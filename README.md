@@ -33,9 +33,16 @@ Written from scratch in [Blood](https://github.com/anomalyco/blood). Windows and
 <img src="docs/linux.png" alt="Globin on Linux in GNOME colours">
 </details>
 
+## Download
+
+**Windows (64-bit):** get the zip from [Releases](https://github.com/alekangelov/globin/releases/latest), unpack it
+and start `globin.exe`. Nothing to install. The program is not signed, so Windows may warn you the first time.
+
+**Linux:** build it yourself, see below.
+
 ## Build and run
 
-There are no ready-made downloads yet. You need [Blood](https://github.com/anomalyco/blood) 0.0.26 and Clang.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.26 and Clang.
 
 | System | Build | Run |
 |---|---|---|
@@ -85,10 +92,13 @@ or `xclip`.
 
 - The macOS code has never been built or run.
 - uTP, incoming connections and DHT are IPv4 only. Torrents that are v2 only are refused.
-- With a download limit set, one torrent can take most of the speed from the others.
 - On Linux the app runs through X11, because the window toolkit draws no title bar on Wayland.
 - Blood is a pre-release language and its Windows support is experimental.
 - Not tested: a real home router, the Play button with a real player, clicking through the Linux app.
+
+## License
+
+[MIT](LICENSE)
 
 <sub>The screenshots show the free films Sintel, Big Buck Bunny, Tears of Steel and Cosmos Laundromat by the
 Blender Foundation.</sub>

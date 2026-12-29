@@ -43,6 +43,20 @@ priv fn engine_main(move e: globin.engine.Engine, move inbox: std.sync.Channel<g
     std.sync.Channel.release(move inbox)
 }
 
+/// A random port that is free for both TCP and UDP, or 0. Windows reserves blocks of UDP ports (for
+/// WSL and Hyper-V), so a port the system picks for TCP is often refused for UDP.
+priv fn free_port(noise: [u8]) -> u16 needs { std.os.Libc, std.sys.Net } {
+    for k in 0..12u64 {
+        let p = (20000 + globin.wire.be16(noise, k * 2).to_u64() % 28000).to_u16()
+        let .Some(l) = move listen_on(p) else { continue }
+        std.sys.Net.close_quiet(move l)
+        let .Some(u) = move (try std.sys.bind_udp(std.sys.SocketAddr.unspecified(p))).ok() else { continue }
+        std.sys.Net.close_quiet(move u)
+        return p
+    }
+    0
+}
+
 pub fn start(o: Options) -> App
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.sys.Dns, globin.win.Kernel }
     fails { StartError } {
@@ -51,10 +65,12 @@ pub fn start(o: Options) -> App
     let .Ok(poller) = move (try std.sys.Poll.open()) else { fail .System }
     let .Ok(waker) = move (try poller.waker(std.sys.Token { raw: 0x4000_0000_0000_0003 })) else { let _ = try std.sys.Poll.close(mut poller); fail .System }
     // The wanted port, else any free one.
-    let first = listen_on(o.port)
+    let first = listen_on(if o.port > 0 { o.port } else { free_port(noise.view_of()) })
     let listener = if move first is .Some(l) { Option.Some(move l) } else { listen_on(0) }
     let port: u16 = if listener is .Some(l) { (try std.sys.Net.local_port(l)).ok() ?? 0 } else { 0 }
-    let udp = (try std.sys.bind_udp(std.sys.SocketAddr.unspecified(port))).ok()
+    // Another UDP port still finds peers when this one is refused.
+    let twin = (try std.sys.bind_udp(std.sys.SocketAddr.unspecified(port))).ok()
+    let udp = if move twin is .Some(u) { Option.Some(move u) } else { (try std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))).ok() }
     if listener is .Some(l) {
         let _ = try std.sys.Net.set_nonblocking(l, true)
         let _ = try std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(l), std.sys.Token { raw: globin.engine.LISTEN_TOKEN }, std.sys.Interest.of(.Readable))

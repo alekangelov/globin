@@ -351,6 +351,7 @@ pub fn Engine.command(mut e: Engine, cmd: globin.bus.Cmd) needs { std.os.Libc, s
             e.cfg.down_limit = down
             e.cfg.up_limit = up
             e.down_tokens = 0.0
+            for t in 0..e.ts.len() { e.ts[t].purse = 0.0 }
             e.up_tokens = 0.0
         }
         .Ratio { tenths } => { e.cfg.ratio = tenths }
@@ -618,11 +619,12 @@ pub fn Engine.on_event(mut e: Engine, move ev: globin.bus.Event) needs { std.os.
 priv fn Engine.run_web(mut e: Engine, t: u64) {
     let .Some(info) = e.ts[t].info else { return }
     if e.ts[t].checking || e.ts[t].pick.left == 0 || e.ts[t].backlog > MAX_BACKLOG { return }
-    if e.cfg.down_limit > 0 && e.down_tokens <= 0.0 { return }
+    if e.cfg.down_limit > 0 && e.ts[t].purse + e.down_tokens <= 0.0 { return }
     let room = std.num.max<u64>(MAX_ACTIVE_BYTES / info.piece_len, 12)
+    let spent: u64 = 0
     for k in 0..e.ts[t].web.len() {
         while e.ts[t].web[k].active < 4 && e.now >= e.ts[t].web[k].next_ns {
-            let piece = e.ts[t].pick.claim(room, e.now) ?? return
+            let piece = e.ts[t].pick.claim(room, e.now) ?? { e.spend(t, spent); return }
             let url = e.ts[t].web[k].url.clone()
             let runs: Vec<globin.bus.WebRun> = []
             for r in globin.disk.runs(info.files, piece * info.piece_len, info.piece_size(piece)) {
@@ -641,11 +643,12 @@ priv fn Engine.run_web(mut e: Engine, t: u64) {
                 runs.push(globin.bus.WebRun { url: full, at: r.at, len: r.len })
             }
             e.ts[t].web[k].active += 1
-            if e.cfg.down_limit > 0 { e.down_tokens -= info.piece_size(piece).to_f64() }
+            spent += info.piece_size(piece)
             let tid = e.ts[t].id
             e.chore(true, .WebPiece { tid, url, piece, runs: move runs })
         }
     }
+    e.spend(t, spent)
 }
 
 // ---------------------------------------------------------------- upkeep
@@ -785,10 +788,30 @@ priv fn Engine.measure(mut e: Engine) {
 
 priv fn refill(tokens: f64, limit: u64, secs: f64) -> f64 { std.num.min(tokens + limit.to_f64() * secs, limit.to_f64()) }
 
+/// Hands out the download allowance for the last `secs` seconds to the torrents that still need data.
+priv fn Engine.refill_down(mut e: Engine, secs: f64) {
+    if e.cfg.down_limit == 0 { return }
+    let limit = e.cfg.down_limit.to_f64()
+    let who: Vec<u64> = []
+    let purses: Vec<f64> = []
+    for t in 0..e.ts.len() {
+        if e.ts[t].running() && !e.ts[t].checking && e.ts[t].info is .Some(_) && e.ts[t].pick.left > 0 {
+            who.push(t)
+            purses.push(e.ts[t].purse)
+        } else { e.ts[t].purse = 0.0 }
+    }
+    if who.len() == 0 { e.down_tokens = 0.0; return }
+    // Half a second's worth each, but always room for a few blocks.
+    let cap = std.num.max(limit * 0.5 / who.len().to_f64(), 49152.0)
+    let pool = globin.engine.share_out(mut purses, e.down_tokens, limit * std.num.min(secs, 1.0), cap)
+    for k in 0..who.len() { e.ts[who[k]].purse = purses[k] }
+    e.down_tokens = std.num.min(pool, limit * 0.5)
+}
+
 pub fn Engine.tick(mut e: Engine) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let secs = (e.now - e.token_ns).to_f64() / 1_000_000_000.0
     e.token_ns = e.now
-    e.down_tokens = refill(e.down_tokens, e.cfg.down_limit, secs)
+    e.refill_down(secs)
     e.up_tokens = refill(e.up_tokens, e.cfg.up_limit, secs)
     e.measure()
     for t in 0..e.ts.len() {

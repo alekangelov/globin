@@ -2,6 +2,17 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:LOCALAPPDATA\Programs\LLVM\bin;$env:PATH"
+
+# Link the Visual C++ runtime in, so that the programs run on a PC without it. The linker takes the first
+# vcruntime.lib it finds, so put the static library first under that name.
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$static = if (Test-Path $vswhere) { & $vswhere -products * -latest -find 'VC\Tools\MSVC\*\lib\x64\libvcruntime.lib' | Select-Object -Last 1 }
+if ($static) {
+    New-Item -ItemType Directory -Force build\vcrt | Out-Null
+    Copy-Item $static build\vcrt\vcruntime.lib
+    $env:LINK = "/libpath:`"$PSScriptRoot\build\vcrt`""
+} else { Write-Warning 'libvcruntime.lib not found: the programs will need the Visual C++ Redistributable.' }
+
 blood build globin.main.main --release -o build/globin.exe
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 blood build globin.cli.main --release -o build/globin-cli.exe

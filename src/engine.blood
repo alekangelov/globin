@@ -163,6 +163,8 @@ pub struct Torrent {
     pub uploaded: u64 = 0
     pub down_mark: u64 = 0
     pub up_mark: u64 = 0
+    /// Bytes this torrent may still ask for under the download limit.
+    pub purse: f64 = 0.0
     pub down_rate: f64 = 0.0
     pub up_rate: f64 = 0.0
     pub dht_ns: u64 = 0
@@ -215,6 +217,7 @@ pub linear struct Engine {
     pub snap: Shared<Mutex<globin.bus.Snap>>
     pub shelf: Shared<Mutex<globin.bus.Shelf>>
     pub selected: u64
+    /// Download allowance that some torrent could not use, free for any other.
     pub down_tokens: f64
     pub up_tokens: f64
     pub token_ns: u64
@@ -980,6 +983,31 @@ priv fn depth(c: Conn) -> u64 {
     std.num.min(std.num.min(n, cap), std.num.max<u64>(c.reqq, 8))
 }
 
+/// Shares out `gain` bytes of download allowance equally. A purse holds at most `cap`; what does not
+/// fit goes to the pool, so a torrent that cannot use its share leaves it to the others.
+pub fn share_out(mut purses: Vec<f64>, pool: f64, gain: f64, cap: f64) -> f64 {
+    let n = purses.len()
+    if n == 0 { return pool }
+    let left = pool
+    let each = gain / n.to_f64()
+    for k in 0..n {
+        let full = purses[k] + each
+        purses[k] = std.num.min(full, cap)
+        left += full - purses[k]
+    }
+    left
+}
+
+/// Takes `len` bytes from a torrent's own allowance, then from the pool. The rest is its debt.
+pub fn Engine.spend(mut e: Engine, t: u64, len: u64) {
+    if e.cfg.down_limit == 0 { return }
+    let n = len.to_f64()
+    let own = std.num.clamp<f64>(e.ts[t].purse, 0.0, n)
+    let pool = std.num.clamp<f64>(e.down_tokens, 0.0, n - own)
+    e.down_tokens -= pool
+    e.ts[t].purse -= n - pool
+}
+
 /// Tops up requests to a peer.
 pub fn Engine.ask(mut e: Engine, c: u64) {
     if e.conns[c].dead || e.conns[c].stage != Stage.Live || e.conns[c].peer_choking || !e.conns[c].am_interested { return }
@@ -990,7 +1018,7 @@ pub fn Engine.ask(mut e: Engine, c: u64) {
     if owed * 4 > want * 3 { return }
     let max = want - owed
     if e.cfg.down_limit > 0 {
-        let afford = std.num.max(e.down_tokens, 0.0) / 16384.0
+        let afford = std.num.max(e.ts[t].purse + e.down_tokens, 0.0) / 16384.0
         max = std.num.min(max, afford.to_u64())
     }
     if max == 0 { return }
@@ -1003,7 +1031,7 @@ pub fn Engine.ask(mut e: Engine, c: u64) {
         let len = globin.picker.block_len(e.ts[t].pick.piece_size(pk.piece.to_u64()), pk.block.to_u64())
         globin.wire.triple(mut b, globin.wire.REQUEST, pk.piece, pk.block * 16384, len.to_u32())
         e.conns[c].reqs.push(pk, e.now)
-        if e.cfg.down_limit > 0 { e.down_tokens -= len.to_f64() }
+        e.spend(t, len)
     }
     e.send(c, b.view_of())
 }

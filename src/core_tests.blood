@@ -192,3 +192,22 @@ test "released blocks are requested again, bad pieces restart" {
     assert p.store(9, 0, data.view_of()) == globin.picker.Got.Unwanted
     assert p.store(0, 0, data.view_of()[0..10]) == globin.picker.Got.Unwanted
 }
+
+test "a download limit is shared equally, and unused shares go to the pool" {
+    // The first torrent spends everything, the second one half its share, the third nothing.
+    let purses: Vec<f64> = [0.0, 0.0, 0.0]
+    let pool = 0.0
+    let got: Vec<f64> = [0.0, 0.0, 0.0]
+    for _ in 0..100u64 {
+        pool = globin.engine.share_out(mut purses, pool, 300.0, 500.0)
+        got[0] += purses[0] + pool
+        purses[0] = 0.0
+        pool = 0.0
+        got[1] += 50.0
+        purses[1] -= 50.0
+    }
+    assert got[1] == 5000.0
+    assert purses[1] == 450.0 && purses[2] == 500.0
+    // Nothing is lost and nothing is invented.
+    assert got[0] + got[1] + purses[1] + purses[2] == 30000.0
+}
