@@ -1,0 +1,300 @@
+/// Decides which 16 KiB block to ask which peer for.
+///
+/// Order: pieces a player is waiting on, then half-finished pieces, then the rarest piece the peer
+/// has (or the first one, in sequential mode). Near the end, and for pieces a player is blocked
+/// on, one block may be asked of several peers so that a slow one cannot stall the download.
+namespace globin.picker
+
+pub const BLOCK: u64 = 16384
+priv const NONE: u32 = 0xFFFF_FFFF
+
+/// How long a block a player needs may be outstanding before another peer is asked too.
+priv const URGENT_NS: u64 = 1_500_000_000
+
+@derive(Copy, Eq, Show)
+pub struct Pick { pub piece: u32, pub block: u32 }
+
+pub struct Block {
+    pub have: bool = false
+    /// How many peers it is requested from.
+    pub asked: u32 = 0
+    pub at_ns: u64 = 0
+}
+
+pub struct Active {
+    pub piece: u32
+    pub size: u64
+    pub buf: std.bytes.Bytes
+    pub blocks: Vec<Block>
+    pub got: u64 = 0
+    /// Blocks neither received nor requested.
+    pub free: u64
+}
+
+/// A player's read position: pieces `from..to` are wanted in order, before anything else.
+@derive(Copy, Eq, Show)
+pub struct Window { pub id: u64, pub from: u64, pub to: u64 }
+
+pub struct Picker {
+    pub n: u64
+    pub piece_len: u64
+    pub total: u64
+    pub have: globin.bits.Bits
+    /// Pieces handed to the hash workers and not back yet.
+    pub pending: globin.bits.Bits
+    pub avail: Vec<u32>
+    /// 0 skip, 1 normal, 2 high, 3 first/last piece of a wanted file.
+    pub prio: Vec<u8>
+    pub active: Vec<Active>
+    /// Piece to index in `active`.
+    pub slot: Vec<u32>
+    pub windows: Vec<Window> = []
+    pub sequential: bool = false
+    pub left: u64
+    /// Recycled piece buffers.
+    pub spare: Vec<std.bytes.Bytes> = []
+    pub seed: u64 = 1
+}
+
+pub fn Picker.new(n: u64, piece_len: u64, total: u64, seed: u64) -> Picker {
+    Picker {
+        n, piece_len, total
+        have: globin.bits.Bits.new(n)
+        pending: globin.bits.Bits.new(n)
+        avail: Vec.filled<u32>(n, 0)
+        prio: Vec.filled<u8>(n, 1)
+        active: []
+        slot: Vec.filled<u32>(n, NONE)
+        left: n
+        seed: seed | 1
+    }
+}
+
+pub fn Picker.piece_size(p: Picker, i: u64) -> u64 { std.num.min(p.piece_len, p.total - i * p.piece_len) }
+
+pub fn block_len(size: u64, b: u64) -> u64 { std.num.min(BLOCK, size - b * BLOCK) }
+
+pub fn Picker.wants(p: Picker, i: u64) -> bool { p.prio[i] > 0 && !p.have.get(i) && !p.pending.get(i) }
+
+/// Counts wanted pieces that are not verified yet.
+pub fn Picker.recount(mut p: Picker) {
+    let left: u64 = 0
+    for i in 0..p.n { if p.prio[i] > 0 && !p.have.get(i) { left += 1 } }
+    p.left = left
+}
+
+pub fn Picker.add_peer(mut p: Picker, b: globin.bits.Bits) {
+    for i in 0..p.n { if b.get(i) { p.avail[i] += 1 } }
+}
+
+pub fn Picker.drop_peer(mut p: Picker, b: globin.bits.Bits) {
+    for i in 0..p.n { if b.get(i) && p.avail[i] > 0 { p.avail[i] -= 1 } }
+}
+
+priv fn Picker.in_window(p: Picker, i: u64) -> bool {
+    for w in p.windows { if i >= w.from && i < w.to { return true } }
+    false
+}
+
+priv fn Picker.open(mut p: Picker, i: u64) -> u64 {
+    let s = p.slot[i]
+    if s != NONE { return s.to_u64() }
+    let size = p.piece_size(i)
+    let buf = p.spare.try_pop() ?? std.bytes.Bytes.new()
+    buf.resize(size, 0)
+    let count = (size + BLOCK - 1) / BLOCK
+    let at = p.active.len()
+    p.active.push(Active { piece: i.to_u32(), size, buf: move buf, blocks: Vec.from_fn(count, { _ => Block {} }), free: count })
+    p.slot[i] = at.to_u32()
+    at
+}
+
+/// Asks for up to `max` free blocks of the piece in slot `s`.
+priv fn Picker.take_free(mut p: Picker, s: u64, max: u64, now: u64, mut out: Vec<Pick>) {
+    if p.active[s].free == 0 { return }
+    let piece = p.active[s].piece
+    for b in 0..p.active[s].blocks.len() {
+        if out.len() >= max { return }
+        if p.active[s].blocks[b].have || p.active[s].blocks[b].asked > 0 { continue }
+        p.active[s].blocks[b].asked = 1
+        p.active[s].blocks[b].at_ns = now
+        p.active[s].free -= 1
+        out.push(Pick { piece, block: b.to_u32() })
+    }
+}
+
+/// Asks again for blocks other peers owe us, when `age` has passed. `mine` filters out blocks this
+/// peer was already asked for.
+priv fn Picker.take_dup(mut p: Picker, s: u64, max: u64, copies: u32, age: u64, now: u64, mine: globin.owed.Owed, mut out: Vec<Pick>) {
+    let piece = p.active[s].piece
+    for b in 0..p.active[s].blocks.len() {
+        if out.len() >= max { return }
+        let bl = p.active[s].blocks[b]
+        if bl.have || bl.asked == 0 || bl.asked >= copies || now < bl.at_ns + age { continue }
+        let pk = Pick { piece, block: b.to_u32() }
+        if mine.has(pk) || out.contains(pk) { continue }
+        p.active[s].blocks[b].asked += 1
+        p.active[s].blocks[b].at_ns = now
+        out.push(pk)
+    }
+}
+
+/// Fills `out` with up to `max` blocks to request from a peer that has `theirs`. `mine` lists what
+/// it already owes us. `room` limits how many new pieces may be opened (memory bound).
+pub fn Picker.pick(mut p: Picker, theirs: globin.bits.Bits, max: u64, room: u64, now: u64, mine: globin.owed.Owed, mut out: Vec<Pick>) {
+    if p.left == 0 { return }
+    // 1. What a player is waiting for, in order.
+    for wi in 0..p.windows.len() {
+        let w = p.windows[wi]
+        for i in w.from..std.num.min(w.to, p.n) {
+            if out.len() >= max { return }
+            if p.have.get(i) || p.pending.get(i) || !theirs.get(i) { continue }
+            let s = p.open(i)
+            p.take_free(s, max, now, mut out)
+            // Only the first few pieces are worth paying for twice.
+            if i < w.from + 3 { p.take_dup(s, max, 3, URGENT_NS, now, mine, mut out) }
+        }
+    }
+    // 2. Finish pieces that are already open.
+    for s in 0..p.active.len() {
+        if out.len() >= max { return }
+        let i = p.active[s].piece.to_u64()
+        if p.active[s].free > 0 && p.prio[i] > 0 && theirs.get(i) { p.take_free(s, max, now, mut out) }
+    }
+    // 3. Open new pieces.
+    let opened: u64 = 0
+    while out.len() < max && p.active.len() < room {
+        let i = p.choose(theirs) ?? p.n
+        if i >= p.n { break }
+        let s = p.open(i)
+        p.take_free(s, max, now, mut out)
+        opened += 1
+    }
+    // 4. Endgame: everything left has been asked for.
+    if out.len() == 0 && opened == 0 && p.active.len() < room {
+        for s in 0..p.active.len() {
+            if out.len() >= std.num.min(max, 32) { return }
+            if theirs.get(p.active[s].piece.to_u64()) { p.take_dup(s, std.num.min(max, 32), 4, 300_000_000, now, mine, mut out) }
+        }
+    }
+}
+
+/// Claims a whole unopened piece for a web seed, which has everything.
+pub fn Picker.claim(mut p: Picker, room: u64, now: u64) -> Option<u64> {
+    if p.left == 0 || p.active.len() >= room { return .None }
+    let all = globin.bits.Bits.full(p.n)
+    for w in p.windows {
+        for i in w.from..std.num.min(w.to, p.n) {
+            if p.have.get(i) || p.pending.get(i) || p.slot[i] != NONE { continue }
+            return .Some(p.grab(i, now))
+        }
+    }
+    let i = p.choose(all)?
+    .Some(p.grab(i, now))
+}
+
+priv fn Picker.grab(mut p: Picker, i: u64, now: u64) -> u64 {
+    let s = p.open(i)
+    let out: Vec<Pick> = []
+    p.take_free(s, std.u64.MAX, now, mut out)
+    i
+}
+
+/// Gives back every block of a claimed piece.
+pub fn Picker.unclaim(mut p: Picker, i: u64) {
+    if p.slot[i] == NONE { return }
+    for b in 0..p.active[p.slot[i].to_u64()].blocks.len() { p.release(Pick { piece: i.to_u32(), block: b.to_u32() }) }
+}
+
+/// The best unopened piece the peer has.
+priv fn Picker.choose(mut p: Picker, theirs: globin.bits.Bits) -> Option<u64> {
+    let best: u64 = p.n
+    let best_prio: u8 = 0
+    let best_avail: u32 = NONE
+    // Start somewhere random so that peers with equal choices spread out.
+    p.seed = p.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    let start = if p.sequential { 0 } else { (p.seed >> 33) % p.n }
+    for k in 0..p.n {
+        let i = if start + k >= p.n { start + k - p.n } else { start + k }
+        let pr = p.prio[i]
+        if pr == 0 || pr < best_prio || p.slot[i] != NONE { continue }
+        if pr == best_prio && (p.sequential || p.avail[i] >= best_avail) { continue }
+        if p.have.get(i) || p.pending.get(i) || !theirs.get(i) { continue }
+        best = i
+        best_prio = pr
+        best_avail = p.avail[i]
+        if p.sequential && pr == 3 { break }
+    }
+    if best < p.n { .Some(best) } else { .None }
+}
+
+/// A request was cancelled, refused or timed out.
+pub fn Picker.release(mut p: Picker, pk: Pick) {
+    let s = p.slot[pk.piece.to_u64()]
+    if s == NONE { return }
+    let a = s.to_u64()
+    let b = pk.block.to_u64()
+    if p.active[a].blocks[b].have || p.active[a].blocks[b].asked == 0 { return }
+    p.active[a].blocks[b].asked -= 1
+    if p.active[a].blocks[b].asked == 0 { p.active[a].free += 1 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Got { Unwanted, Stored, Complete }
+
+/// Stores a received block.
+pub fn Picker.store(mut p: Picker, piece: u64, begin: u64, data: [u8]) -> Got {
+    if piece >= p.n || begin % BLOCK != 0 { return .Unwanted }
+    let s = p.slot[piece]
+    if s == NONE { return .Unwanted }
+    let a = s.to_u64()
+    let b = begin / BLOCK
+    if b >= p.active[a].blocks.len() || data.len() != block_len(p.active[a].size, b) { return .Unwanted }
+    if p.active[a].blocks[b].have { return .Unwanted }
+    if p.active[a].blocks[b].asked == 0 { p.active[a].free -= 1 }
+    p.active[a].blocks[b].have = true
+    p.active[a].buf.copy_from_slice(begin, data, 0, data.len())
+    p.active[a].got += 1
+    if p.active[a].got == p.active[a].blocks.len() { .Complete } else { .Stored }
+}
+
+/// Takes a complete piece's bytes out for hashing and marks it pending.
+pub fn Picker.take_piece(mut p: Picker, piece: u64) -> std.bytes.Bytes {
+    let a = p.close(piece)
+    p.pending.set(piece, true)
+    let Active { buf, .. } = move a
+    buf
+}
+
+/// Forgets a half-finished piece (its file was deselected).
+pub fn Picker.abandon(mut p: Picker, piece: u64) {
+    if p.slot[piece] == NONE { return }
+    let Active { buf, .. } = p.close(piece)
+    p.recycle(move buf)
+}
+
+priv fn Picker.close(mut p: Picker, piece: u64) -> Active {
+    let s = p.slot[piece].to_u64()
+    let last = p.active.len() - 1
+    if s != last {
+        p.active.swap(s, last)
+        p.slot[p.active[s].piece.to_u64()] = s.to_u32()
+    }
+    p.slot[piece] = NONE
+    p.active.try_pop() ?? Active { piece: 0, size: 0, buf: std.bytes.Bytes.new(), blocks: [], free: 0 }
+}
+
+pub fn Picker.recycle(mut p: Picker, move buf: std.bytes.Bytes) {
+    if p.spare.len() < 32 { p.spare.push(move buf) }
+}
+
+/// The hash workers answered. Returns whether the piece is now had.
+pub fn Picker.verified(mut p: Picker, piece: u64, ok: bool) {
+    p.pending.set(piece, false)
+    if ok && !p.have.get(piece) {
+        p.have.set(piece, true)
+        if p.prio[piece] > 0 && p.left > 0 { p.left -= 1 }
+    }
+}
+
+pub fn Picker.in_any_window(p: Picker, i: u64) -> bool { p.in_window(i) }

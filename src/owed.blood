@@ -1,0 +1,66 @@
+/// The blocks one peer owes us, oldest first. Answers come back almost in order, so looking from
+/// the front finds each one at once however long the list is.
+namespace globin.owed
+
+@derive(Copy)
+pub struct Req { pub pick: globin.picker.Pick, pub at_ns: u64, priv gone: bool = false }
+
+pub struct Owed {
+    priv items: Vec<Req> = []
+    /// Everything before this has been answered.
+    priv head: u64 = 0
+    priv live: u64 = 0
+}
+
+pub fn Owed.new() -> Owed { Owed {} }
+
+pub fn Owed.len(o: Owed) -> u64 { o.live }
+
+pub fn Owed.push(mut o: Owed, pick: globin.picker.Pick, now: u64) {
+    o.items.push(Req { pick, at_ns: now })
+    o.live += 1
+}
+
+/// Removes a block. Returns false when the peer does not owe it.
+pub fn Owed.take(mut o: Owed, pick: globin.picker.Pick) -> bool {
+    for i in o.head..o.items.len() {
+        if o.items[i].gone || o.items[i].pick != pick { continue }
+        o.items[i].gone = true
+        o.live -= 1
+        while o.head < o.items.len() && o.items[o.head].gone { o.head += 1 }
+        if o.head == o.items.len() { o.items.clear(); o.head = 0 }
+        else if o.head > 4096 { o.items.drop_front(o.head); o.head = 0 }
+        return true
+    }
+    false
+}
+
+pub fn Owed.has(o: Owed, pick: globin.picker.Pick) -> bool {
+    for i in o.head..o.items.len() { if !o.items[i].gone && o.items[i].pick == pick { return true } }
+    false
+}
+
+/// When the oldest open request was sent.
+pub fn Owed.oldest_ns(o: Owed) -> Option<u64> { if o.live == 0 { .None } else { .Some(o.items[o.head].at_ns) } }
+
+/// Empties the list and returns what was in it.
+pub fn Owed.drain(mut o: Owed) -> Vec<globin.picker.Pick> {
+    let out: Vec<globin.picker.Pick> = []
+    for i in o.head..o.items.len() { if !o.items[i].gone { out.push(o.items[i].pick) } }
+    o.items.clear()
+    o.head = 0
+    o.live = 0
+    out
+}
+
+priv fn nth(b: u32) -> globin.picker.Pick { globin.picker.Pick { piece: 1, block: b } }
+
+test "blocks can be answered in any order" {
+    let o = Owed {}
+    for b in 0..6u32 { o.push(nth(b), 10 + b.to_u64()) }
+    assert o.take(nth(2)) && !o.take(nth(2)) && !o.take(nth(9))
+    assert o.len() == 5 && o.oldest_ns() == Option.Some(10)
+    assert o.take(nth(0)) && o.take(nth(1)) && o.oldest_ns() == Option.Some(13)
+    assert o.has(nth(4)) && !o.has(nth(1))
+    assert o.drain() == [nth(3), nth(4), nth(5)] && o.len() == 0 && o.oldest_ns() is .None
+}

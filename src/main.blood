@@ -1,0 +1,201 @@
+/// The desktop program: starts the engine and runs the window.
+namespace globin.main
+
+@derive(Copy, Eq)
+pub enum Win { Main }
+
+/// The file a player should open: the largest playable one, else none.
+priv fn best_file(d: globin.bus.Detail) -> Option<globin.bus.FileRow> {
+    let out: Option<globin.bus.FileRow> = .None
+    let most: u64 = 0
+    for f in d.files { if globin.stream.playable(f.path) && f.len > most { most = f.len; out = .Some(f.clone()) } }
+    out
+}
+
+priv fn play(mut s: globin.gui.State, app: globin.app.App, r: globin.bus.Row) needs { std.sys.Fs, std.sys.Process, globin.win.Desk } {
+    let .Some(f) = best_file(s.snap.detail) else { s.error = "There is nothing to play in this torrent"; return }
+    let url = globin.stream.url_for(app.stream_port, app.token, r.hash, f.index, f.path)
+    let ok = false
+    if s.prefs.player.is_empty() {
+        // A bare address would open the browser; a playlist opens the default player.
+        let list = std.path.join(s.state_dir, "play.m3u8")
+        if (try std.sys.Fs.write_atomic(list, std.bytes.of_str("#EXTM3U\n#EXTINF:-1,${r.name}\n$url\n").view_of())).is_ok() { ok = globin.desk.open(list) }
+    } else { ok = globin.desk.play_in(s.prefs.player, url) }
+    s.error = if ok { "" } else { "Could not open your video player" }
+}
+
+priv fn act(mut s: globin.gui.State, a: globin.gui.Act, app: globin.app.App) needs { std.sys.Fs, std.sys.Process, globin.win.Desk } {
+    let .Some(r) = s.row() else { return }
+    s.removing = false
+    let stopped = r.phase == globin.bus.Phase.Paused || r.phase == globin.bus.Phase.Failed
+    match a {
+        .Toggle => { if stopped { app.handle.cmd(.Resume { id: r.id }) } else { app.handle.cmd(.Pause { id: r.id }) } }
+        .Remove => app.handle.cmd(.Remove { id: r.id, files: false })
+        .RemoveFiles => app.handle.cmd(.Remove { id: r.id, files: true })
+        .Recheck => app.handle.cmd(.Recheck { id: r.id })
+        .Announce => app.handle.cmd(.Announce { id: r.id })
+        .Sequential => app.handle.cmd(.Sequential { id: r.id, on: !r.sequential })
+        .Folder => { let _ = globin.desk.reveal(r.dir, r.name) }
+        .CopyLink => { s.error = if globin.desk.copy_text(r.magnet) { "" } else { "Could not copy the link" } }
+        .Play => play(mut s, app, r)
+    }
+}
+
+priv fn confirm(mut s: globin.gui.State, app: globin.app.App) needs { std.sys.Fs } {
+    let link = s.link.trim().clone()
+    if link.is_empty() { s.error = "Paste a magnet link or choose a file"; return }
+    if link.starts_with("magnet:") { app.handle.cmd(.AddMagnet { link, dir: s.dir.clone(), paused: false }) }
+    else {
+        let .Some(data) = (try std.sys.Fs.read(link)).ok() else { s.error = "Cannot read that file"; return }
+        app.handle.cmd(.AddFile { data: move data, dir: s.dir.clone(), paused: false })
+    }
+    s.adding = false
+    s.error = ""
+    s.page = .Torrents
+    s.filter = .All
+}
+
+priv fn save(s: globin.gui.State) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write_atomic(std.path.join(s.state_dir, "settings"), s.prefs.encode().view_of())
+}
+
+/// Digits only; anything else is ignored rather than refused while typing.
+priv fn digits(t: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..t.len() { let c = t.byte(i); if c >= '0' && c <= '9' && n < 100_000_000 { n = n * 10 + (c - '0').to_u64() } }
+    n
+}
+
+priv fn apply(s: globin.gui.State, app: globin.app.App) {
+    app.handle.cmd(.Limits { down: s.prefs.down * 1024, up: s.prefs.up * 1024 })
+    app.handle.cmd(.Ratio { tenths: s.prefs.ratio })
+    app.handle.cmd(.Dht { on: s.prefs.dht })
+    app.handle.cmd(.Encrypt { on: s.prefs.encrypt })
+}
+
+priv fn update(mut s: globin.gui.State, move msg: globin.gui.Msg, app: globin.app.App) needs { std.sys.Fs, std.sys.Process, globin.win.Desk, globin.look.Registry, globin.assoc.Keys } {
+    if (msg is .Browse || msg is .BrowseDir || msg is .BrowseHome || msg is .BrowsePlayer) && !globin.desk.can_choose() {
+        s.error = "Type the path instead, or install zenity or kdialog to browse"
+        return
+    }
+    match move msg {
+        .Tick => {
+            s.snap = app.read()
+            let news = app.opened()
+            if news.len() > 0 { globin.desk.raise("Globin") }
+            for l in news { if !l.is_empty() { s.queue.push(l.clone()) } }
+            if !s.adding && s.queue.len() > 0 {
+                s.link = s.queue[0].clone()
+                s.queue.drop_front(1)
+                s.adding = true
+                s.error = ""
+                s.dir = s.prefs.dir.clone()
+            }
+            s.ticks += 1
+            if s.ticks % 2 == 0 {
+                s.down.drop_front(1)
+                s.down.push(s.snap.down.to_f32())
+                s.up.drop_front(1)
+                s.up.push(s.snap.up.to_f32())
+            }
+            // Follow the system when it switches between light and dark. Outside Windows that
+            // means running a program, so look less often.
+            let every: u64 = if globin.desk.is_windows() { 8 } else { 40 }
+            if s.ticks % every == 0 { s.look = globin.look.read(s.prefs.theme) }
+            if s.sel == 0 && s.snap.rows.len() > 0 { s.sel = s.snap.rows[0].id; app.handle.cmd(.Select { id: s.sel }) }
+            if s.in_order_done(s.prefs.in_order) is .Some(id) { app.handle.cmd(.Sequential { id, on: true }) }
+        }
+        .Pick(id) => { s.sel = id; app.handle.cmd(.Select { id }) }
+        .Show(f) => { s.filter = f; s.page = .Torrents }
+        .Open(t) => { s.tab = t }
+        .By(b) => { if s.sort == b { s.desc = !s.desc } else { s.sort = b; s.desc = false } }
+        .Do(a) => act(mut s, a, app)
+        .OpenAdd => { s.adding = true; s.link = ""; s.error = ""; s.dir = s.prefs.dir.clone() }
+        .CloseAdd => { s.adding = false; s.error = "" }
+        .Link(t) => { s.link = move t }
+        .Dir(t) => { s.dir = move t }
+        .Browse => { if globin.desk.pick_file("Choose a torrent", "torrent") is .Some(p) { s.link = p } }
+        .BrowseDir => { if globin.desk.pick_folder("Save to") is .Some(p) { s.dir = p } }
+        .Confirm => confirm(mut s, app)
+        .AskRemove => { s.removing = true }
+        .CloseRemove => { s.removing = false }
+        .Search(t) => { s.search = move t }
+        .Prio(n) => {
+            if n < s.snap.detail.files.len() {
+                let f = s.snap.detail.files[n]
+                app.handle.cmd(.FilePrio { id: s.snap.detail.id, file: f.index, prio: (f.prio + 1) % 3 })
+            }
+        }
+        .Go(p) => { s.page = p }
+        .Choose(c) => {
+            match c {
+                .Theme(i) => { s.prefs.theme = if i == 1 { .Light } else if i == 2 { .Dark } else { .System }; s.look = globin.look.read(s.prefs.theme) }
+                .InOrder => { s.prefs.in_order = !s.prefs.in_order }
+                .Dht => { s.prefs.dht = !s.prefs.dht }
+                .MapPort => { s.prefs.map_port = !s.prefs.map_port }
+                .Encrypt => { s.prefs.encrypt = !s.prefs.encrypt }
+                .Links => {
+                    s.choose = false
+                    match globin.assoc.set(globin.assoc.Names {}, !s.links) {
+                        .Done => {}
+                        .Choose => { s.choose = true; let _ = globin.desk.open("ms-settings:defaultapps?registeredAppUser=Globin") }
+                        .Failed => { s.error = "Could not register Globin for links" }
+                    }
+                    s.links = globin.assoc.is_on(globin.assoc.Names {})
+                }
+                .Ratio(i) => { s.prefs.ratio = if i == 1 { 10 } else if i == 2 { 20 } else if i == 3 { 50 } else { 0 } }
+            }
+            if c == globin.gui.Choice.MapPort { app.handle.cmd(.MapPort { on: s.prefs.map_port }) }
+            apply(s, app)
+            save(s)
+        }
+        .Write(e, t) => {
+            match e {
+                .Home => { s.prefs.dir = move t }
+                .Player => { s.prefs.player = move t }
+                .Down => { s.prefs.down = digits(t) }
+                .Up => { s.prefs.up = digits(t) }
+                .Port => { s.prefs.port = std.num.min<u64>(digits(t), 65535); s.restart = true }
+            }
+            apply(s, app)
+            save(s)
+        }
+        .BrowseHome => { if globin.desk.pick_folder("Download folder") is .Some(p) { s.prefs.dir = p; save(s) } }
+        .BrowsePlayer => { if globin.desk.pick_file("Choose a video player", "") is .Some(p) { s.prefs.player = p; save(s) } }
+    }
+}
+
+priv fn go() -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, globin.win.Kernel, globin.win.Desk, globin.look.Registry, globin.assoc.Keys, ui.WindowHost } {
+    let state_dir = globin.desk.state_dir()
+    let args = std.os.args()
+    let link = if args.len() > 0 && !args[0].starts_with("--") { args[0].clone() } else { "" }
+    if !link.is_empty() && !link.starts_with("magnet:") { link = globin.assoc.absolute(link) }
+    globin.desk.yield_front()
+    if globin.once.hand_over(state_dir, link) { return 0 }
+    let home = globin.desk.downloads()
+    let raw = (try std.sys.Fs.read(std.path.join(state_dir, "settings"))).ok() ?? []
+    let prefs = globin.prefs.parse(raw.view_of(), home)
+    let .Ok(app) = move (try globin.app.start(globin.app.Options { port: prefs.port.to_u16(), state_dir: state_dir.clone(), down_limit: prefs.down * 1024, up_limit: prefs.up * 1024, dht: prefs.dht, map_port: prefs.map_port, encrypt: prefs.encrypt, ratio: prefs.ratio })) else { return 1 }
+    let s = globin.gui.State { look: globin.look.read(prefs.theme), dir: prefs.dir.clone(), prefs, state_dir }
+    s.links = globin.assoc.is_on(globin.assoc.Names {})
+    if !link.is_empty() { s.adding = true; s.link = link }
+    globin.once.announce(s.state_dir, app.stream_port, app.token)
+    if args.contains("--settings") { s.page = .Settings }
+    let r = ui.app.Runner.open<Win, globin.gui.Msg>()
+    while r.next(mut s,
+        { s, mut sh =>
+            sh.window_with(Win.Main, "Globin", ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w: 1180.0, h: 740.0 }, min: .Some(ui.Size { w: 900.0, h: 520.0 }) }, theme: s.look.kit(), capacity: 2048 })
+            sh.every("tick", std.time.millis(500), .Tick)
+        },
+        { _, s, mut v => globin.gui.draw(s, mut v) },
+        { mut s, move m, mut _ => update(mut s, move m, app) }
+    ) {}
+    r.close()
+    globin.once.retire(s.state_dir)
+    app.finish(0)
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env } {
+    provide { std.os.Libc, globin.win.Kernel, globin.win.Desk, globin.look.Registry, globin.assoc.Keys, ui.WindowHost } { go() }
+}

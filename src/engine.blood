@@ -1,0 +1,1052 @@
+/// The engine: one thread that owns every socket and every torrent's state. It never blocks on
+/// disk, hashing, DNS or HTTP; workers do those and post events back.
+namespace globin.engine
+
+pub const MS: u64 = 1_000_000
+pub const SEC: u64 = 1_000_000_000
+
+pub const LISTEN_TOKEN: u64 = 0x4000_0000_0000_0001
+pub const UDP_TOKEN: u64 = 0x4000_0000_0000_0002
+
+pub const MAX_CONNS: u64 = 400
+pub const MAX_CONNS_PER_TORRENT: u64 = 120
+pub const MAX_DIALING: u64 = 100
+pub const MAX_MESSAGE: u64 = 4_194_304
+pub const UPLOAD_SLOTS: u64 = 8
+/// Verified-but-unwritten data allowed in memory before we stop asking for more.
+pub const MAX_BACKLOG: u64 = 268_435_456
+pub const MAX_ACTIVE_BYTES: u64 = 201_326_592
+
+@derive(Copy)
+pub struct UpReq { pub piece: u32, pub begin: u32, pub len: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Dialing, Handshake, Live }
+
+pub struct Conn {
+    pub gen: u64
+    pub addr: std.sys.SocketAddr
+    pub stage: Stage
+    pub incoming: bool
+    /// 0 until an incoming peer names a torrent.
+    pub tid: u64
+    pub born_ns: u64
+    pub rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much to ask the socket for at once; follows what it delivers.
+    pub rx_want: u64 = 65536
+    /// Unsent buffers in order, how far into the first we are, and the bytes left in all.
+    pub out: Vec<std.bytes.Bytes> = []
+    pub out_at: u64 = 0
+    pub out_len: u64 = 0
+    pub want_write: bool = false
+    pub sent_handshake: bool = false
+    pub peer_id: globin.meta.Hash20 = globin.meta.Hash20 { b: [0; 20] }
+    pub client: str = ""
+    pub fast: bool = false
+    pub ext: bool = false
+    pub am_choking: bool = true
+    pub am_interested: bool = false
+    pub peer_choking: bool = true
+    pub peer_interested: bool = false
+    pub has: globin.bits.Bits = globin.bits.Bits.new(0)
+    /// The peer sent its bitfield before we knew how many pieces there are.
+    pub early: Vec<u8> = []
+    pub early_all: bool = false
+    pub early_have: Vec<u32> = []
+    pub ut_metadata: u8 = 0
+    pub ut_pex: u8 = 0
+    pub upload_only: bool = false
+    pub reqq: u64 = 250
+    pub reqs: globin.owed.Owed = globin.owed.Owed.new()
+    pub ups: Vec<UpReq> = []
+    pub reading: u64 = 0
+    pub last_rx_ns: u64
+    pub last_tx_ns: u64
+    pub last_piece_ns: u64 = 0
+    pub snubbed: bool = false
+    pub bad: u32 = 0
+    pub down_total: u64 = 0
+    pub up_total: u64 = 0
+    pub down_mark: u64 = 0
+    pub up_mark: u64 = 0
+    pub down_rate: f64 = 0.0
+    pub up_rate: f64 = 0.0
+    pub optimistic: bool = false
+    pub meta_asked_ns: u64 = 0
+    pub pex_ns: u64 = 0
+    pub pex_sent: Vec<std.sys.SocketAddr> = []
+    pub crypt: Option<globin.mse.Crypt> = .None
+    /// We call this peer with an encrypted handshake.
+    pub veil: bool = false
+    pub shake: Option<globin.mse.Shake> = .None
+    /// Whether the handshake is encrypted is decided, and `rx` holds plain bytes.
+    pub settled: bool = false
+    pub heard: bool = false
+    /// Set when the connection runs over UDP; its slot in `socks` is then empty.
+    pub utp: Option<globin.utp.Sock> = .None
+    /// Bytes added to `rx` from UDP but not looked at yet.
+    pub fresh: u64 = 0
+    pub wet: bool = false
+    pub dead: bool = false
+}
+
+/// Ways to reach a peer, as bits of `Known.way`.
+pub const VEILED: u8 = 1
+pub const OVER_UDP: u8 = 2
+
+@derive(Copy)
+pub struct Known {
+    pub addr: std.sys.SocketAddr
+    pub fails: u32 = 0
+    pub next_ns: u64 = 0
+    pub live: bool = false
+    /// How to call: plain TCP first, then whatever the last failure suggests.
+    pub way: u8 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum UdpStage { Idle, Resolving, Connecting, Announcing }
+
+pub struct Tracker {
+    pub url: str
+    pub next_ns: u64 = 0
+    pub busy: bool = false
+    pub fails: u32 = 0
+    pub status: str = "Waiting"
+    pub seeds: u64 = 0
+    pub leeches: u64 = 0
+    pub what: globin.tracker.What = .Started
+    // UDP only.
+    pub udp: bool = false
+    pub stage: UdpStage = .Idle
+    pub addr: Option<std.sys.SocketAddr> = .None
+    pub tx: u32 = 0
+    pub sent_ns: u64 = 0
+    pub tries: u32 = 0
+}
+
+pub struct WebSeed { pub url: str, pub active: u64 = 0, pub fails: u32 = 0, pub next_ns: u64 = 0 }
+
+pub struct MetaFetch {
+    pub size: u64 = 0
+    pub data: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub got: Vec<bool> = []
+    pub asked_ns: Vec<u64> = []
+}
+
+@derive(Copy)
+pub struct Reader { pub id: u64, pub from: u64, pub to: u64, pub seen_ns: u64 }
+
+pub struct Torrent {
+    pub id: u64
+    pub hash: globin.meta.Hash20
+    pub name: str
+    pub dir: str
+    pub info: Option<globin.meta.Info> = .None
+    pub pick: globin.picker.Picker = globin.picker.Picker.new(0, 1, 0, 1)
+    pub file_prio: Vec<u8> = []
+    pub sequential: bool = false
+    pub paused: bool
+    pub error: str = ""
+    pub trackers: Vec<Tracker> = []
+    pub web: Vec<WebSeed> = []
+    pub known: Vec<Known> = []
+    pub meta: MetaFetch = MetaFetch {}
+    /// Hash check: the next piece to queue, and how many answers are due.
+    pub checking: bool = false
+    pub check_next: u64 = 0
+    pub check_due: u64 = 0
+    pub check_done: u64 = 0
+    pub backlog: u64 = 0
+    pub readers: Vec<Reader> = []
+    pub downloaded: u64 = 0
+    pub uploaded: u64 = 0
+    pub down_mark: u64 = 0
+    pub up_mark: u64 = 0
+    pub down_rate: f64 = 0.0
+    pub up_rate: f64 = 0.0
+    pub dht_ns: u64 = 0
+    pub choke_ns: u64 = 0
+    pub choke_round: u64 = 0
+    pub dirty: bool = true
+    pub finished: bool = false
+    pub closing: u64 = 0
+    pub delete: bool = false
+}
+
+pub struct Config {
+    pub port: u16 = 0
+    pub state_dir: str
+    pub down_limit: u64 = 0
+    pub up_limit: u64 = 0
+    pub ratio: u64 = 0
+    pub dht: bool = true
+    /// Accept loopback addresses from trackers and other peers (tests).
+    pub allow_local: bool = false
+    /// Refuse connections that are not encrypted.
+    pub encrypt: bool = false
+    pub utp: bool = true
+    pub map_port: bool = false
+    /// Call every peer over uTP (tests).
+    pub utp_first: bool = false
+}
+
+pub linear struct Engine {
+    pub cfg: Config
+    pub id: globin.meta.Hash20
+    pub key: u32
+    pub now: u64
+    pub poller: std.sys.Poller
+    pub listener: Option<std.os.Fd>
+    pub udp: Option<std.os.Fd>
+    pub port: u16
+    pub socks: Vec<Option<std.os.Fd>>
+    pub conns: Vec<Conn>
+    pub free: Vec<u64>
+    pub gen: u64
+    pub ts: Vec<Torrent>
+    pub next_tid: u64
+    pub disks: Vec<std.sync.Sink<globin.disk.Job>>
+    /// The first half handles trackers and DNS, the rest web seeds, so neither delays the other.
+    pub chores: Vec<std.sync.Sink<globin.bus.Chore>>
+    pub chore_next: u64
+    pub dht: globin.dht.Dht
+    pub dht_boot_ns: u64
+    pub snap: Shared<Mutex<globin.bus.Snap>>
+    pub shelf: Shared<Mutex<globin.bus.Shelf>>
+    pub selected: u64
+    pub down_tokens: f64
+    pub up_tokens: f64
+    pub token_ns: u64
+    pub rate_ns: u64
+    pub publish_ns: u64
+    pub save_ns: u64
+    pub notice: str
+    pub notice_seq: u64
+    pub mapped: str
+    pub map_ns: u64
+    pub rng: u64
+    pub quit: bool
+    pub udp_out: Vec<globin.dht.Out>
+    /// Connections with new UDP data, and the one that had some last.
+    pub wet: Vec<u64>
+    pub utp_last: u64
+    /// Used read buffers, kept so that uploading does not allocate.
+    pub spare: Vec<std.bytes.Bytes>
+}
+
+pub fn Engine.new(move cfg: Config, id: globin.meta.Hash20, seed: u64, port: u16, move poller: std.sys.Poller, move listener: Option<std.os.Fd>, move udp: Option<std.os.Fd>,
+    move disks: Vec<std.sync.Sink<globin.disk.Job>>, move chores: Vec<std.sync.Sink<globin.bus.Chore>>, move dht: globin.dht.Dht,
+    move snap: Shared<Mutex<globin.bus.Snap>>, move shelf: Shared<Mutex<globin.bus.Shelf>>) -> Engine {
+    Engine {
+        cfg, id, key: (seed & 0x7FFF_FFFF).to_u32(), now: 0
+        poller: move poller, listener: move listener, udp: move udp, port
+        socks: Vec.new_linear<Option<std.os.Fd>>(), conns: [], free: [], gen: 0
+        ts: [], next_tid: 1
+        disks: move disks, chores: move chores, chore_next: 0
+        dht, dht_boot_ns: 0
+        snap: move snap, shelf: move shelf, selected: 0
+        down_tokens: 0.0, up_tokens: 0.0, token_ns: 0, rate_ns: 0, publish_ns: 0, save_ns: 0
+        notice: "", notice_seq: 0, mapped: "", map_ns: 0, rng: seed | 1, quit: false, udp_out: [], wet: [], utp_last: 0, spare: []
+    }
+}
+
+pub fn Engine.random(mut e: Engine) -> u64 {
+    e.rng = e.rng ^ (e.rng << 13)
+    e.rng = e.rng ^ (e.rng >> 7)
+    e.rng = e.rng ^ (e.rng << 17)
+    e.rng
+}
+
+pub fn Engine.say(mut e: Engine, s: str) {
+    e.notice = s.clone()
+    e.notice_seq += 1
+}
+
+pub fn Engine.find(e: Engine, tid: u64) -> Option<u64> { e.ts.find_index({ t => t.id == tid }) }
+
+pub fn Torrent.running(t: Torrent) -> bool { !t.paused && t.error.is_empty() && t.closing == 0 }
+
+pub fn Torrent.complete(t: Torrent) -> bool { t.info is .Some(_) && !t.checking && t.pick.left == 0 }
+
+/// Bytes still needed, as trackers want to hear it.
+pub fn Torrent.left_bytes(t: Torrent) -> u64 {
+    if t.info is .Some(info) { std.num.min(info.total, t.pick.left * info.piece_len) } else { 16384 }
+}
+
+pub fn Torrent.done_bytes(t: Torrent) -> u64 {
+    let .Some(info) = t.info else { return 0 }
+    let n = t.pick.have.count * info.piece_len
+    if info.pieces() > 0 && t.pick.have.get(info.pieces() - 1) {
+        n - (info.piece_len - info.piece_size(info.pieces() - 1))
+    } else { n }
+}
+
+// ---------------------------------------------------------------- connections
+
+pub fn token_of(slot: u64, gen: u64) -> std.sys.Token { std.sys.Token { raw: slot | (gen << 16) } }
+
+/// Finds a live connection from the id handed to a worker.
+pub fn Engine.conn_by_token(e: Engine, raw: u64) -> Option<u64> {
+    let slot = raw & 0xFFFF
+    if slot >= e.conns.len() || e.conns[slot].dead || e.conns[slot].gen != raw >> 16 { return .None }
+    .Some(slot)
+}
+
+pub fn Engine.live_conns(e: Engine) -> u64 { e.conns.len() - e.free.len() }
+
+pub fn Engine.count_conns(e: Engine, tid: u64) -> u64 { e.conns.count({ c => !c.dead && c.tid == tid }) }
+
+/// Puts a connection into a free slot.
+priv fn Engine.seat(mut e: Engine, move c: Conn) -> u64 {
+    if e.free.try_pop() is .Some(s) { e.conns[s] = move c; return s }
+    e.conns.push(move c)
+    e.socks.push_linear(.None)
+    e.conns.len() - 1
+}
+
+/// Takes ownership of a connected or connecting socket.
+pub fn Engine.adopt(mut e: Engine, move fd: std.os.Fd, addr: std.sys.SocketAddr, stage: Stage, incoming: bool, tid: u64) -> Option<u64> needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    e.gen += 1
+    let gen = e.gen
+    let c = Conn { gen, addr, stage, incoming, tid, born_ns: e.now, last_rx_ns: e.now, last_tx_ns: e.now }
+    let slot = e.seat(move c)
+    // Windows sizes this too small for one fast, distant peer. Linux grows it by itself, unless set.
+    if std.os.target() is .Windows {
+        provide { std.os.Libc } { let _ = try std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 2_097_152); let _ = try std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, 4_194_304) }
+    }
+    let interest = if stage == Stage.Dialing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if (try std.sys.Poll.register_fd(mut e.poller, std.os.Fd.borrow(fd), token_of(slot, gen), interest)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        e.conns[slot].dead = true
+        e.free.push(slot)
+        return .None
+    }
+    e.conns[slot].want_write = stage == Stage.Dialing
+    let old = std.mem.replace(mut e.socks[slot], .Some(move fd))
+    if move old is .Some(f) { std.sys.Net.close_quiet(move f) }
+    .Some(slot)
+}
+
+pub fn Engine.dial(mut e: Engine, tid: u64, addr: std.sys.SocketAddr, way: u8) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let veil = e.cfg.encrypt || (way & VEILED) != 0
+    if (way & OVER_UDP) != 0 {
+        let noise = e.random()
+        let s = globin.utp.Sock.dial(addr, noise, e.now / 1000, mut e.udp_out)
+        e.gen += 1
+        let _ = e.seat(Conn { gen: e.gen, addr, stage: .Dialing, incoming: false, tid, born_ns: e.now, last_rx_ns: e.now, last_tx_ns: e.now, veil, utp: .Some(move s) })
+        return true
+    }
+    match move (try std.sys.Net.connect_start(addr)) {
+        .Ok(started) => match move started {
+            .Connected { fd } => {
+                let .Some(c) = e.adopt(move fd, addr, .Handshake, false, tid) else { return false }
+                e.conns[c].veil = veil
+                e.open(c)
+            }
+            .InProgress { fd } => {
+                let .Some(c) = e.adopt(move fd, addr, .Dialing, false, tid) else { return false }
+                e.conns[c].veil = veil
+            }
+        }
+        .Err(_) => return false
+    }
+    true
+}
+
+/// Decides how to call a peer that did not work out, or gives it a rest.
+priv fn Engine.rethink(mut e: Engine, c: u64, k: Known) -> Known {
+    let n = k
+    n.live = false
+    if e.conns[c].down_total > 0 || e.conns[c].up_total > 0 { n.fails = 0 }
+    else {
+        if !e.conns[c].incoming {
+            let v4 = k.addr.is_v4() && e.udp is .Some(_) && e.cfg.utp
+            let mute = e.conns[c].stage == Stage.Handshake && !e.conns[c].heard
+            let next: Option<u8> =
+                // Hung up on a plain hello: it may insist on encryption.
+                if mute && (k.way & VEILED) == 0 && !e.cfg.encrypt { .Some(k.way | VEILED) }
+                // Nobody answered: a home router may still let UDP through.
+                else if (mute || e.conns[c].stage == Stage.Dialing) && (k.way & OVER_UDP) == 0 && v4 { .Some(OVER_UDP) }
+                else { .None }
+            if next is .Some(way) {
+                n.way = way
+                n.next_ns = e.now + SEC / 4
+                return n
+            }
+            if e.conns[c].stage != Stage.Live { n.way = 0 }
+        }
+        n.fails += 1
+    }
+    let wait: u64 = std.num.min<u64>(600, 15 << std.num.min<u32>(n.fails, 6).to_u64())
+    n.next_ns = e.now + wait * SEC
+    n
+}
+
+/// Drops a connection and gives back everything it owed.
+pub fn Engine.hang_up(mut e: Engine, c: u64) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    if e.conns[c].dead { return }
+    let was_live = e.conns[c].stage == Stage.Live
+    let tid = e.conns[c].tid
+    let addr = e.conns[c].addr
+    if e.find(tid) is .Some(t) {
+        for pk in e.conns[c].reqs.drain() { e.ts[t].pick.release(pk) }
+        if was_live { e.ts[t].pick.drop_peer(e.conns[c].has) }
+        for k in 0..e.ts[t].known.len() {
+            if e.ts[t].known[k].addr == addr { let n = e.rethink(c, e.ts[t].known[k]); e.ts[t].known[k] = n; break }
+        }
+    }
+    let old = std.mem.replace(mut e.socks[c], .None)
+    if move old is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut e.poller, std.os.Fd.borrow(fd))
+        std.sys.Net.close_quiet(move fd)
+    }
+    let line = std.mem.take(mut e.conns[c].utp)
+    if move line is .Some(s) { s.close(e.now / 1000, mut e.udp_out) }
+    e.conns[c].dead = true
+    e.conns[c].tid = 0
+    let _ = e.conns[c].reqs.drain()
+    e.conns[c].ups.clear()
+    e.conns[c].rx = std.bytes.Bytes.new()
+    e.conns[c].out = []
+    e.conns[c].out_at = 0
+    e.conns[c].out_len = 0
+    e.conns[c].crypt = .None
+    e.conns[c].shake = .None
+    e.free.push(c)
+}
+
+/// A number nobody else can guess in time to matter.
+priv fn Engine.noise(mut e: Engine) -> globin.meta.Hash20 {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(e.dht.id.b)
+    for _ in 0..3u64 { let r = e.random(); b.push_u64_be(r) }
+    b.push_u64_be(e.now)
+    globin.meta.sha1(b.view_of())
+}
+
+priv fn Engine.ciphers(e: Engine) -> u32 { if e.cfg.encrypt { globin.mse.RC4 } else { globin.mse.PLAIN | globin.mse.RC4 } }
+
+/// Speaks first on a connection we made.
+pub fn Engine.open(mut e: Engine, c: u64) {
+    if !e.conns[c].veil { e.greet(c); return }
+    let .Some(t) = e.find(e.conns[c].tid) else { return }
+    e.conns[c].sent_handshake = true
+    let hello = std.bytes.Bytes.new()
+    globin.wire.handshake(mut hello, e.ts[t].hash, e.id)
+    let out = std.bytes.Bytes.new()
+    let noise = e.noise()
+    e.conns[c].shake = .Some(globin.mse.Shake.dial(noise, e.ts[t].hash, hello.view_of(), e.ciphers(), mut out))
+    e.send(c, out.view_of())
+}
+
+/// Works out whether a new connection is encrypted, and carries that handshake on. Returns false to
+/// drop the peer.
+priv fn Engine.settle(mut e: Engine, c: u64) -> bool {
+    if e.conns[c].shake is .None {
+        if !e.conns[c].incoming { e.conns[c].settled = true; return true }
+        let .Some(plain) = globin.mse.is_plain(e.conns[c].rx.view_of()) else { return true }
+        if plain { e.conns[c].settled = true; return !e.cfg.encrypt }
+        let noise = e.noise()
+        e.conns[c].shake = .Some(globin.mse.Shake.answer(noise, e.ciphers()))
+    }
+    let hashes: Vec<globin.meta.Hash20> = []
+    if e.conns[c].incoming { for t in e.ts { if t.running() { hashes.push(t.hash) } } }
+    let taken = std.mem.take(mut e.conns[c].shake)
+    let .Some(k) = move taken else { return false }
+    let out = std.bytes.Bytes.new()
+    let step = k.step(e.conns[c].rx.view_of(), hashes, mut out)
+    if out.len() > 0 { e.send(c, out.view_of()) }
+    match move step {
+        .Wait => { e.conns[c].shake = .Some(move k); true }
+        .Bad => false
+        .Done { used, lead, crypt } => {
+            let rx = std.bytes.Bytes.new()
+            rx.push_bytes(lead.view_of())
+            rx.push_bytes(e.conns[c].rx.view_of()[used..])
+            let secure = crypt is .Some(_)
+            e.conns[c].crypt = move crypt
+            if secure { let all = rx.len(); e.unlock(c, mut rx, lead.len(), all) }
+            e.conns[c].rx = move rx
+            e.conns[c].settled = true
+            true
+        }
+    }
+}
+
+priv fn Engine.unlock(mut e: Engine, c: u64, mut b: std.bytes.Bytes, from: u64, to: u64) {
+    let k = std.mem.take(mut e.conns[c].crypt)
+    if move k is .Some(cr) {
+        cr.open(mut b, from, to)
+        e.conns[c].crypt = .Some(move cr)
+    }
+}
+
+/// Queues our half of the handshake.
+pub fn Engine.greet(mut e: Engine, c: u64) {
+    let .Some(t) = e.find(e.conns[c].tid) else { return }
+    if e.conns[c].sent_handshake { return }
+    e.conns[c].sent_handshake = true
+    let b = std.bytes.Bytes.new()
+    globin.wire.handshake(mut b, e.ts[t].hash, e.id)
+    e.send(c, b.view_of())
+}
+
+/// Queues a small message, encrypting when the stream is.
+pub fn Engine.send(mut e: Engine, c: u64, data: [u8]) {
+    let last = e.conns[c].out.len()
+    if last == 0 || e.conns[c].out[last - 1].len() > 32768 { e.conns[c].out.push(std.bytes.Bytes.new()) } else { last -= 1 }
+    let from = e.conns[c].out[last].len()
+    e.conns[c].out[last].push_bytes(data)
+    e.conns[c].out_len += data.len()
+    e.seal(c, last, from)
+}
+
+/// Queues a whole buffer without copying it.
+pub fn Engine.send_whole(mut e: Engine, c: u64, move b: std.bytes.Bytes) {
+    e.conns[c].out_len += b.len()
+    e.conns[c].out.push(move b)
+    let last = e.conns[c].out.len() - 1
+    e.seal(c, last, 0)
+}
+
+priv fn Engine.seal(mut e: Engine, c: u64, k: u64, from: u64) {
+    if e.conns[c].crypt is .None { return }
+    let taken = std.mem.take(mut e.conns[c].crypt)
+    if move taken is .Some(cr) {
+        let to = e.conns[c].out[k].len()
+        cr.seal(mut e.conns[c].out[k], from, to)
+        e.conns[c].crypt = .Some(move cr)
+    }
+}
+
+/// Keeps a used buffer for the next disk read.
+pub fn Engine.keep(mut e: Engine, move b: std.bytes.Bytes) {
+    if b.cap() >= 65536 && e.spare.len() < 64 { e.spare.push(move b) }
+}
+
+pub fn Engine.send_simple(mut e: Engine, c: u64, id: u8) {
+    let b = std.bytes.Bytes.new()
+    globin.wire.message(mut b, id)
+    e.send(c, b.view_of())
+}
+
+/// Writes what the socket will take, and asks to be woken for the rest.
+pub fn Engine.flush(mut e: Engine, c: u64) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    if e.conns[c].dead || e.conns[c].stage == Stage.Dialing { return }
+    if e.conns[c].utp is .Some(_) { e.flush_utp(c); return }
+    let broken = false
+    if e.socks[c] is .Some(fd) {
+        while e.conns[c].out.len() > 0 {
+            match (try std.sys.Net.send_from(fd, e.conns[c].out[0], e.conns[c].out_at)) {
+                .Ok(n) => {
+                    if n == 0 { break }
+                    e.sent(c, n)
+                }
+                .Err(err) => { if !(err.kind is .WouldBlock) { broken = true }; break }
+            }
+        }
+    }
+    if broken { e.hang_up(c); return }
+    let want = e.conns[c].out.len() > 0
+    if want != e.conns[c].want_write {
+        e.conns[c].want_write = want
+        let i = std.sys.Interest.of(.Readable)
+        if want { i = i.with(.Writable) }
+        if e.socks[c] is .Some(fd) {
+            let _ = try std.sys.Poll.modify_fd(mut e.poller, std.os.Fd.borrow(fd), token_of(c, e.conns[c].gen), i)
+        }
+    }
+}
+
+/// Cuts queued bytes into packets while the line has room.
+priv fn Engine.flush_utp(mut e: Engine, c: u64) {
+    let taken = std.mem.take(mut e.conns[c].utp)
+    let .Some(s) = move taken else { return }
+    while e.conns[c].out.len() > 0 && s.room() >= std.num.min(e.conns[c].out_len, globin.utp.PAYLOAD) {
+        let at = e.conns[c].out_at
+        let have = e.conns[c].out[0].len() - at
+        if have >= globin.utp.PAYLOAD || e.conns[c].out.len() == 1 {
+            let n = std.num.min(have, globin.utp.PAYLOAD)
+            s.write(e.conns[c].out[0].view_of()[at..at + n], e.now / 1000, mut e.udp_out)
+            e.sent(c, n)
+            continue
+        }
+        // Fill the packet from the next buffers.
+        let p = std.bytes.Bytes.with_capacity(globin.utp.PAYLOAD)
+        while p.len() < globin.utp.PAYLOAD && e.conns[c].out.len() > 0 {
+            let from = e.conns[c].out_at
+            let n = std.num.min(e.conns[c].out[0].len() - from, globin.utp.PAYLOAD - p.len())
+            p.push_bytes(e.conns[c].out[0].view_of()[from..from + n])
+            e.sent(c, n)
+        }
+        s.write(p.view_of(), e.now / 1000, mut e.udp_out)
+    }
+    e.conns[c].utp = .Some(move s)
+}
+
+/// Moves past `n` bytes of the first queued buffer.
+priv fn Engine.sent(mut e: Engine, c: u64, n: u64) {
+    e.conns[c].out_at += n
+    e.conns[c].out_len -= n
+    e.conns[c].last_tx_ns = e.now
+    if e.conns[c].out_at == e.conns[c].out[0].len() {
+        e.conns[c].out_at = 0
+        if (try e.conns[c].out.remove(0)).ok() is .Some(b) { e.keep(b) }
+    }
+}
+
+priv fn Conn.speaks(k: Conn, from: std.sys.SocketAddr, id: u16, other: bool) -> bool {
+    if k.utp is .Some(s) { !k.dead && s.owns(from, id, other) } else { false }
+}
+
+/// Handles a uTP packet: finds its connection or starts one.
+pub fn Engine.on_utp(mut e: Engine, from: std.sys.SocketAddr, d: [u8], id: u16) {
+    if !e.cfg.utp { return }
+    let other = globin.utp.is_syn(d) || globin.utp.is_reset(d)
+    let c = e.utp_last
+    if c >= e.conns.len() || !e.conns[c].speaks(from, id, other) {
+        if e.conns.find_index({ k => k.speaks(from, id, other) }) is .Some(i) { c = i }
+        else {
+            if globin.utp.is_reset(d) { return }
+            if !globin.utp.is_syn(d) || e.live_conns() >= MAX_CONNS { globin.utp.refuse(from, d, mut e.udp_out); return }
+            let noise = e.random()
+            let s = globin.utp.Sock.accept(from, d, noise, e.now / 1000, mut e.udp_out)
+            e.gen += 1
+            let _ = e.seat(Conn { gen: e.gen, addr: from, stage: .Handshake, incoming: true, tid: 0, born_ns: e.now, last_rx_ns: e.now, last_tx_ns: e.now, utp: .Some(move s) })
+            return
+        }
+        e.utp_last = c
+    }
+    let taken = std.mem.take(mut e.conns[c].utp)
+    let .Some(s) = move taken else { return }
+    s.take(d, e.now / 1000, mut e.udp_out)
+    e.conns[c].fresh += s.inp.len()
+    e.conns[c].rx.push_bytes(s.inp.view_of())
+    s.inp.clear()
+    e.conns[c].utp = .Some(move s)
+    if !e.conns[c].wet { e.conns[c].wet = true; e.wet.push(c) }
+}
+
+/// Acts on what a batch of uTP packets brought.
+pub fn Engine.dry(mut e: Engine) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let list = std.mem.take(mut e.wet)
+    for c in list {
+        e.conns[c].wet = false
+        if e.conns[c].dead { continue }
+        let phase = if e.conns[c].utp is .Some(s) { s.phase } else { globin.utp.Phase.Closed }
+        if e.conns[c].stage == Stage.Dialing && phase == globin.utp.Phase.Open {
+            e.conns[c].stage = .Handshake
+            e.conns[c].born_ns = e.now
+            e.open(c)
+        }
+        let got = std.mem.replace(mut e.conns[c].fresh, 0)
+        if got > 0 && !e.arrived(c, got) { continue }
+        if phase == globin.utp.Phase.Closed { e.hang_up(c); continue }
+        e.ask(c)
+        e.serve(c)
+        e.flush(c)
+        let taken = std.mem.take(mut e.conns[c].utp)
+        if move taken is .Some(s) { s.answer(e.now / 1000, mut e.udp_out); e.conns[c].utp = .Some(move s) }
+    }
+}
+
+/// Looks after one uTP connection's timers. Returns false when it is gone.
+pub fn Engine.tend_utp(mut e: Engine, c: u64) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let taken = std.mem.take(mut e.conns[c].utp)
+    let .Some(s) = move taken else { return true }
+    s.tick(e.now / 1000, mut e.udp_out)
+    let gone = s.phase == globin.utp.Phase.Closed
+    e.conns[c].utp = .Some(move s)
+    if gone { e.hang_up(c) }
+    !gone
+}
+
+/// Handles `got` bytes that were just added to `rx`. Returns false when the peer was dropped.
+priv fn Engine.arrived(mut e: Engine, c: u64, got: u64) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    e.conns[c].last_rx_ns = e.now
+    e.conns[c].heard = true
+    if !e.conns[c].settled {
+        if !e.settle(c) { e.hang_up(c); return false }
+        if !e.conns[c].settled { return true }
+    } else if e.conns[c].crypt is .Some(_) {
+        let rx = std.mem.replace(mut e.conns[c].rx, std.bytes.Bytes.new())
+        let to = rx.len()
+        e.unlock(c, mut rx, to - got, to)
+        e.conns[c].rx = move rx
+    }
+    let rx = std.mem.replace(mut e.conns[c].rx, std.bytes.Bytes.new())
+    let used = e.digest(c, rx)
+    if e.conns[c].dead { return false }
+    rx.consume(used)
+    e.conns[c].rx = move rx
+    true
+}
+
+/// Reads everything available (bounded, so one fast peer cannot starve the others).
+pub fn Engine.receive(mut e: Engine, c: u64) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let budget: u64 = 2_097_152
+    let closed = false
+    while budget > 0 {
+        let got: u64 = 0
+        let want = e.conns[c].rx_want
+        if e.socks[c] is .Some(fd) {
+            match (try std.sys.Net.recv_upto(fd, mut e.conns[c].rx, want)) {
+                .Ok(n) => { if n == 0 { closed = true }; got = n }
+                .Err(err) => { if !(err.kind is .WouldBlock) { closed = true } }
+            }
+        }
+        if got == 0 { break }
+        budget = std.u64.saturating_sub(budget, got)
+        if !e.arrived(c, got) { return }
+        if got < want {
+            // The socket is empty. The library clears what it asks for, so ask for less next time.
+            if got * 4 < want { e.conns[c].rx_want = std.num.max<u64>(want / 2, 16384) }
+            break
+        }
+        e.conns[c].rx_want = std.num.min<u64>(want * 2, 1_048_576)
+    }
+    if closed { e.hang_up(c); return }
+    e.ask(c)
+    e.serve(c)
+    e.flush(c)
+}
+
+/// Handles every whole message in `rx` and answers how many bytes that used.
+priv fn Engine.digest(mut e: Engine, c: u64, rx: std.bytes.Bytes) -> u64 needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let d = rx.view_of()
+    let at: u64 = 0
+    if e.conns[c].stage == Stage.Handshake {
+        if d.len() < globin.wire.HANDSHAKE_LEN { return 0 }
+        if !e.on_handshake(c, d) { e.hang_up(c); return 0 }
+        at = globin.wire.HANDSHAKE_LEN
+    }
+    while at + 4 <= d.len() {
+        let len = globin.wire.be32(d, at).to_u64()
+        if len > MAX_MESSAGE { e.hang_up(c); return at }
+        if at + 4 + len > d.len() { break }
+        if len > 0 && !e.on_message(c, d[at + 4], d[at + 5..at + 4 + len]) { e.hang_up(c); return at }
+        if e.conns[c].dead { return at }
+        at += 4 + len
+    }
+    at
+}
+
+priv fn Engine.on_handshake(mut e: Engine, c: u64, d: [u8]) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    if d[0] != 19 || !d[1..20].eq(std.bytes.of_str("BitTorrent protocol").view_of()) { return false }
+    let hash = globin.meta.Hash20.from(d[28..48])
+    let id = globin.meta.Hash20.from(d[48..68])
+    if id == e.id { return false }
+    let t = e.ts.find_index({ x => x.hash == hash }) ?? return false
+    if !e.ts[t].running() { return false }
+    let tid = e.ts[t].id
+    if e.conns[c].tid != 0 && e.conns[c].tid != tid { return false }
+    // One connection per peer.
+    if e.conns.any({ o => !o.dead && o.stage == Stage.Live && o.tid == tid && o.peer_id == id }) { return false }
+    if e.conns[c].incoming && e.count_conns(tid) >= MAX_CONNS_PER_TORRENT { return false }
+    e.conns[c].tid = tid
+    e.conns[c].peer_id = id
+    e.conns[c].client = globin.wire.client_name(id)
+    e.conns[c].ext = (d[25] & 0x10) != 0
+    e.conns[c].fast = (d[27] & 0x04) != 0
+    e.conns[c].stage = .Live
+    e.conns[c].last_piece_ns = e.now
+    e.conns[c].has = globin.bits.Bits.new(e.ts[t].pick.n)
+    e.greet(c)
+    if e.conns[c].ext { e.send_ext_handshake(c, t) }
+    e.send_have_state(c, t)
+    if (d[27] & 0x01) != 0 && e.cfg.dht {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_be(3)
+        b.push_byte(globin.wire.PORT)
+        b.push_u16_be(e.port)
+        e.send(c, b.view_of())
+    }
+    true
+}
+
+priv fn Engine.send_have_state(mut e: Engine, c: u64, t: u64) {
+    let b = std.bytes.Bytes.new()
+    let h = e.ts[t].pick.have.count
+    let known = e.ts[t].info is .Some(_)
+    if e.conns[c].fast && (!known || h == 0) { globin.wire.message(mut b, globin.wire.HAVE_NONE) }
+    else if e.conns[c].fast && h == e.ts[t].pick.n { globin.wire.message(mut b, globin.wire.HAVE_ALL) }
+    else if known && h > 0 { globin.wire.bitfield(mut b, e.ts[t].pick.have) }
+    e.send(c, b.view_of())
+}
+
+priv fn Engine.send_ext_handshake(mut e: Engine, c: u64, t: u64) {
+    let b = std.bytes.Bytes.new()
+    b.push_str("d1:md11:ut_metadatai1e")
+    if !e.is_private(t) { b.push_str("6:ut_pexi2e") }
+    b.push_str("e")
+    if e.ts[t].info is .Some(info) {
+        b.push_str("13:metadata_size")
+        globin.bencode.put_int(mut b, info.raw.len().to_i64())
+    }
+    b.push_str("1:p")
+    globin.bencode.put_int(mut b, e.port.to_i64())
+    b.push_str("4:reqqi2000e1:v10:Globin 0.1e")
+    let m = std.bytes.Bytes.new()
+    globin.wire.extended(mut m, 0, b.view_of())
+    e.send(c, m.view_of())
+}
+
+pub fn Engine.is_private(e: Engine, t: u64) -> bool {
+    if e.ts[t].info is .Some(info) { info.private } else { false }
+}
+
+/// Handles one message. Returns false to drop the peer.
+priv fn Engine.on_message(mut e: Engine, c: u64, id: u8, p: [u8]) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let t = e.find(e.conns[c].tid) ?? return false
+    let known = e.ts[t].info is .Some(_)
+    let n = e.ts[t].pick.n
+    if id == globin.wire.PIECE {
+        if p.len() < 8 { return false }
+        return e.on_block(c, t, globin.wire.be32(p, 0).to_u64(), globin.wire.be32(p, 4).to_u64(), p[8..])
+    }
+    if id == globin.wire.CHOKE {
+        e.conns[c].peer_choking = true
+        // With the fast extension the peer rejects each request itself.
+        if !e.conns[c].fast { e.return_requests(c, t) }
+        return true
+    }
+    if id == globin.wire.UNCHOKE { e.conns[c].peer_choking = false; return true }
+    if id == globin.wire.INTERESTED {
+        e.conns[c].peer_interested = true
+        // Do not make a newcomer wait for the next round while there is a free slot.
+        if e.conns[c].am_choking && e.unchoked(e.ts[t].id) < UPLOAD_SLOTS { e.set_choke(c, false) }
+        return true
+    }
+    if id == globin.wire.NOT_INTERESTED { e.conns[c].peer_interested = false; return true }
+    if id == globin.wire.HAVE {
+        if p.len() != 4 { return false }
+        let i = globin.wire.be32(p, 0)
+        if !known {
+            if e.conns[c].early_have.len() < 100_000 { e.conns[c].early_have.push(i) }
+            return true
+        }
+        if i.to_u64() >= n { return false }
+        if !e.conns[c].has.get(i.to_u64()) {
+            e.conns[c].has.set(i.to_u64(), true)
+            e.ts[t].pick.avail[i.to_u64()] += 1
+            if !e.conns[c].am_interested && e.ts[t].pick.wants(i.to_u64()) { e.interest(c, t) }
+        }
+        return true
+    }
+    if id == globin.wire.BITFIELD {
+        if !known { e.conns[c].early = p.to_vec(); return true }
+        let .Some(b) = globin.bits.Bits.from_wire(n, p) else { return false }
+        e.take_bits(c, t, move b)
+        return true
+    }
+    if id == globin.wire.HAVE_ALL {
+        if !known { e.conns[c].early_all = true; return true }
+        e.take_bits(c, t, globin.bits.Bits.full(n))
+        return true
+    }
+    if id == globin.wire.HAVE_NONE { return true }
+    if id == globin.wire.REQUEST {
+        if p.len() != 12 { return false }
+        let r = UpReq { piece: globin.wire.be32(p, 0), begin: globin.wire.be32(p, 4), len: globin.wire.be32(p, 8) }
+        let i = r.piece.to_u64()
+        let ok = known && !e.conns[c].am_choking && e.ts[t].pick.have.get(i) && r.len > 0 && r.len <= 131_072
+            && r.begin.to_u64() + r.len.to_u64() <= e.ts[t].pick.piece_size(i) && e.conns[c].ups.len() < 4000
+        if ok { e.conns[c].ups.push(r) }
+        else if e.conns[c].fast {
+            let b = std.bytes.Bytes.new()
+            globin.wire.triple(mut b, globin.wire.REJECT, r.piece, r.begin, r.len)
+            e.send(c, b.view_of())
+        }
+        return true
+    }
+    if id == globin.wire.CANCEL {
+        if p.len() != 12 { return false }
+        let i = globin.wire.be32(p, 0)
+        let b = globin.wire.be32(p, 4)
+        e.conns[c].ups.retain({ u => !(u.piece == i && u.begin == b) })
+        return true
+    }
+    if id == globin.wire.REJECT {
+        if p.len() != 12 { return false }
+        let pk = globin.picker.Pick { piece: globin.wire.be32(p, 0), block: (globin.wire.be32(p, 4).to_u64() / globin.picker.BLOCK).to_u32() }
+        if e.conns[c].reqs.take(pk) { e.ts[t].pick.release(pk) }
+        return true
+    }
+    if id == globin.wire.PORT {
+        if p.len() == 2 && e.cfg.dht && !e.is_private(t) {
+            if e.conns[c].addr is .V4 { ip, .. } {
+                e.dht.bootstrap([std.sys.SocketAddr.v4(ip, globin.wire.be16(p, 0))], e.now, mut e.udp_out)
+            }
+        }
+        return true
+    }
+    if id == globin.wire.EXTENDED && p.len() > 0 { return e.on_extended(c, t, p[0], p[1..]) }
+    true
+}
+
+priv fn Engine.take_bits(mut e: Engine, c: u64, t: u64, move b: globin.bits.Bits) {
+    e.ts[t].pick.drop_peer(e.conns[c].has)
+    e.ts[t].pick.add_peer(b)
+    e.conns[c].has = move b
+    e.interest(c, t)
+}
+
+/// Tells the peer whether it has anything we want.
+pub fn Engine.interest(mut e: Engine, c: u64, t: u64) {
+    let want = false
+    if e.ts[t].pick.left > 0 && !e.ts[t].checking {
+        if e.conns[c].has.is_full() { want = true }
+        else { for i in 0..e.ts[t].pick.n { if e.conns[c].has.get(i) && e.ts[t].pick.prio[i] > 0 && !e.ts[t].pick.have.get(i) { want = true; break } } }
+    }
+    if want != e.conns[c].am_interested {
+        e.conns[c].am_interested = want
+        e.send_simple(c, if want { globin.wire.INTERESTED } else { globin.wire.NOT_INTERESTED })
+    }
+}
+
+pub fn Engine.return_requests(mut e: Engine, c: u64, t: u64) {
+    for pk in e.conns[c].reqs.drain() { e.ts[t].pick.release(pk) }
+    let _ = e.conns[c].reqs.drain()
+}
+
+pub fn Engine.unchoked(e: Engine, tid: u64) -> u64 { e.conns.count({ c => !c.dead && c.tid == tid && !c.am_choking && c.peer_interested }) }
+
+pub fn Engine.set_choke(mut e: Engine, c: u64, on: bool) {
+    if e.conns[c].am_choking == on { return }
+    e.conns[c].am_choking = on
+    if on {
+        let ups = std.mem.take(mut e.conns[c].ups)
+        if e.conns[c].fast {
+            let b = std.bytes.Bytes.new()
+            for u in ups { globin.wire.triple(mut b, globin.wire.REJECT, u.piece, u.begin, u.len) }
+            e.send(c, b.view_of())
+        }
+    }
+    e.send_simple(c, if on { globin.wire.CHOKE } else { globin.wire.UNCHOKE })
+}
+
+// ---------------------------------------------------------------- downloading
+
+priv fn Engine.on_block(mut e: Engine, c: u64, t: u64, piece: u64, begin: u64, data: [u8]) -> bool {
+    let pk = globin.picker.Pick { piece: piece.to_u32(), block: (begin / globin.picker.BLOCK).to_u32() }
+    e.conns[c].down_total += data.len()
+    e.conns[c].last_piece_ns = e.now
+    e.conns[c].snubbed = false
+    // A block we never asked for, or gave up on: ignore it.
+    if !e.conns[c].reqs.take(pk) { return true }
+    let got = e.ts[t].pick.store(piece, begin, data)
+    if got == globin.picker.Got.Unwanted { return true }
+    e.ts[t].downloaded += data.len()
+    e.cancel_twins(c, t, pk)
+    if got == globin.picker.Got.Complete { e.submit(t, piece) }
+    true
+}
+
+/// Endgame leaves copies of a request with other peers; call them off.
+priv fn Engine.cancel_twins(mut e: Engine, c: u64, t: u64, pk: globin.picker.Pick) {
+    if e.ts[t].pick.windows.len() == 0 && e.ts[t].pick.left > 40 { return }
+    let tid = e.ts[t].id
+    let len = globin.picker.block_len(e.ts[t].pick.piece_size(pk.piece.to_u64()), pk.block.to_u64()).to_u32()
+    for o in 0..e.conns.len() {
+        if o == c || e.conns[o].dead || e.conns[o].tid != tid { continue }
+        if e.conns[o].reqs.take(pk) {
+            let b = std.bytes.Bytes.new()
+            globin.wire.triple(mut b, globin.wire.CANCEL, pk.piece, pk.block * 16384, len)
+            e.send(o, b.view_of())
+        }
+    }
+}
+
+/// Hands a complete piece to a hash worker.
+pub fn Engine.submit(mut e: Engine, t: u64, piece: u64) {
+    let buf = e.ts[t].pick.take_piece(piece)
+    e.ts[t].backlog += buf.len()
+    let tid = e.ts[t].id
+    let w = piece % e.disks.len_linear()
+    let _ = e.disks[w].send(.Write { tid, piece, buf: move buf })
+}
+
+/// How many blocks to keep in flight: 1.5 seconds' worth at the measured rate, or four times what
+/// came since the last measurement, which lets a fast new peer ramp up within a few round trips.
+/// Past 8 MB only 0.15 seconds' worth: more than any round trip needs would keep pieces from
+/// other peers.
+priv fn depth(c: Conn) -> u64 {
+    if c.snubbed { return 1 }
+    let rate = c.down_rate / 16384.0
+    let fresh = (c.down_total - c.down_mark) / 16384 * 4
+    let n = std.num.max((rate * 1.5).to_u64(), fresh) + 48
+    let cap = std.num.clamp<u64>((rate * 0.15).to_u64(), 500, 2000)
+    std.num.min(std.num.min(n, cap), std.num.max<u64>(c.reqq, 8))
+}
+
+/// Tops up requests to a peer.
+pub fn Engine.ask(mut e: Engine, c: u64) {
+    if e.conns[c].dead || e.conns[c].stage != Stage.Live || e.conns[c].peer_choking || !e.conns[c].am_interested { return }
+    let t = e.find(e.conns[c].tid) ?? return
+    if !e.ts[t].running() || e.ts[t].checking || e.ts[t].backlog > MAX_BACKLOG { return }
+    let want = depth(e.conns[c])
+    let owed = e.conns[c].reqs.len()
+    if owed * 4 > want * 3 { return }
+    let max = want - owed
+    if e.cfg.down_limit > 0 {
+        let afford = std.num.max(e.down_tokens, 0.0) / 16384.0
+        max = std.num.min(max, afford.to_u64())
+    }
+    if max == 0 { return }
+    let out: Vec<globin.picker.Pick> = []
+    let room = std.num.max<u64>(MAX_ACTIVE_BYTES / e.ts[t].pick.piece_len, 12)
+    e.ts[t].pick.pick(e.conns[c].has, max, room, e.now, e.conns[c].reqs, mut out)
+    if out.len() == 0 { return }
+    let b = std.bytes.Bytes.with_capacity(out.len() * 17)
+    for pk in out {
+        let len = globin.picker.block_len(e.ts[t].pick.piece_size(pk.piece.to_u64()), pk.block.to_u64())
+        globin.wire.triple(mut b, globin.wire.REQUEST, pk.piece, pk.block * 16384, len.to_u32())
+        e.conns[c].reqs.push(pk, e.now)
+        if e.cfg.down_limit > 0 { e.down_tokens -= len.to_f64() }
+    }
+    e.send(c, b.view_of())
+}
+
+// ---------------------------------------------------------------- uploading
+
+/// Starts disk reads for queued upload requests, joining neighbours into one read.
+pub fn Engine.serve(mut e: Engine, c: u64) {
+    if e.conns[c].dead || e.conns[c].ups.len() == 0 { return }
+    let t = e.find(e.conns[c].tid) ?? return
+    if !e.ts[t].running() { return }
+    // Read well ahead of the socket so that disk and network overlap: half a second's worth.
+    let ahead = std.num.clamp<u64>((e.conns[c].up_rate * 0.5).to_u64(), 4_194_304, 33_554_432)
+    while e.conns[c].ups.len() > 0 && e.conns[c].reading + e.conns[c].out_len < ahead {
+        if e.cfg.up_limit > 0 && e.up_tokens <= 0.0 { return }
+        let first = e.conns[c].ups[0]
+        let len = first.len.to_u64()
+        let k: u64 = 1
+        // Only plain 16 KiB neighbours join, so the reply can be cut back into the same blocks.
+        while first.len == 16384 && k < e.conns[c].ups.len() && len < 524_288 {
+            let u = e.conns[c].ups[k]
+            if u.piece != first.piece || u.begin.to_u64() != first.begin.to_u64() + len || u.len != 16384 { break }
+            len += 16384
+            k += 1
+        }
+        e.conns[c].ups.drop_front(k)
+        e.conns[c].reading += len
+        if e.cfg.up_limit > 0 { e.up_tokens -= len.to_f64() }
+        let tid = e.ts[t].id
+        let conn = token_of(c, e.conns[c].gen).raw
+        let w = first.piece.to_u64() % e.disks.len_linear()
+        let buf = e.spare.try_pop() ?? std.bytes.Bytes.new()
+        let _ = e.disks[w].send(.Read { tid, conn, piece: first.piece.to_u64(), begin: first.begin.to_u64(), len, whole: first.len != 16384, buf: move buf })
+    }
+}
+
+pub fn Engine.on_read(mut e: Engine, tid: u64, conn: u64, len: u64, move data: std.bytes.Bytes, ok: bool) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let .Some(c) = e.conn_by_token(conn) else { e.keep(move data); return }
+    if !ok { e.hang_up(c); return }
+    e.conns[c].reading = std.u64.saturating_sub(e.conns[c].reading, len)
+    e.conns[c].up_total += len
+    if e.find(tid) is .Some(t) { e.ts[t].uploaded += len }
+    e.send_whole(c, move data)
+    e.serve(c)
+    e.flush(c)
+}

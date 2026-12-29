@@ -1,0 +1,310 @@
+/// Serves torrent files to a media player over local HTTP while they download. Reading a part that
+/// is not here yet makes the engine fetch it next, so seeking works anywhere in the file.
+namespace globin.stream
+
+priv const CHUNK: u64 = 1_048_576
+priv const STALL_NS: u64 = 120_000_000_000
+
+/// The request line and the headers we care about.
+pub struct Request {
+    pub method: str = ""
+    pub path: str = ""
+    pub host: str = ""
+    pub range: str = ""
+    pub close: bool = false
+}
+
+pub fn parse_request(head: str) -> Option<Request> {
+    let lines = head.split("\r\n")
+    let r = Request {}
+    let first = true
+    for l in lines {
+        if first {
+            first = false
+            let parts = l.split(" ")
+            if parts.len() != 3 { return .None }
+            r.method = parts[0].clone()
+            r.path = parts[1].clone()
+            r.close = parts[2] == "HTTP/1.0"
+            continue
+        }
+        let c = l.find(":") ?? continue
+        let k = l[0..c].clone().ascii_lower_str()
+        let v = l[c + 1..].trim().clone()
+        if k == "host" { r.host = v.ascii_lower_str() }
+        if k == "range" { r.range = v.clone() }
+        if k == "connection" { r.close = v.ascii_lower_str() == "close" }
+    }
+    .Some(r)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Range { Whole, Part { from: u64, to: u64 }, Bad }
+
+/// Reads a `Range` header for a file of `len` bytes. `to` is exclusive. Several ranges at once are
+/// answered with the whole file, which HTTP allows.
+pub fn parse_range(h: str, len: u64) -> Range {
+    if !h.starts_with("bytes=") || h.contains(",") { return .Whole }
+    let s = h[6..]
+    let dash = s.find("-") ?? return .Whole
+    let a = s[0..dash].trim()
+    let b = s[dash + 1..].trim()
+    if a.is_empty() {
+        let n = number(b) ?? return .Whole
+        if n == 0 || len == 0 { return .Bad }
+        return .Part { from: std.u64.saturating_sub(len, n), to: len }
+    }
+    let from = number(a) ?? return .Whole
+    if from >= len { return .Bad }
+    if b.is_empty() { return .Part { from, to: len } }
+    let to = number(b) ?? return .Whole
+    if to < from { return .Whole }
+    .Part { from, to: std.num.min(to, len - 1) + 1 }
+}
+
+priv fn number(s: str) -> Option<u64> { (try std.num.parse_u64(s)).ok() }
+
+pub fn content_type(path: str) -> str {
+    let p = path.ascii_lower_str()
+    let ext = p[(p.rfind(".") ?? return "application/octet-stream") + 1..]
+    if ext == "mp4" || ext == "m4v" { "video/mp4" }
+    else if ext == "mkv" { "video/x-matroska" }
+    else if ext == "webm" { "video/webm" }
+    else if ext == "avi" { "video/x-msvideo" }
+    else if ext == "mov" { "video/quicktime" }
+    else if ext == "ts" || ext == "m2ts" { "video/mp2t" }
+    else if ext == "mpg" || ext == "mpeg" { "video/mpeg" }
+    else if ext == "wmv" { "video/x-ms-wmv" }
+    else if ext == "mp3" { "audio/mpeg" }
+    else if ext == "flac" { "audio/flac" }
+    else if ext == "m4a" { "audio/mp4" }
+    else if ext == "ogg" || ext == "opus" { "audio/ogg" }
+    else if ext == "wav" { "audio/wav" }
+    else if ext == "srt" || ext == "txt" { "text/plain; charset=utf-8" }
+    else { "application/octet-stream" }
+}
+
+/// Whether a file is something a player opens.
+pub fn playable(path: str) -> bool {
+    let t = content_type(path)
+    t.starts_with("video/") || t.starts_with("audio/")
+}
+
+/// The address of a file for players. The token keeps web pages and other users from guessing it.
+pub fn url_for(port: u16, token: str, hash: str, file: u64, path: str) -> str {
+    let u = "http://127.0.0.1:$port/$token/$hash/$file/"
+    let name = path[(path.rfind("/") ?? 0)..]
+    if name.starts_with("/") { name = name[1..] }
+    std.url.encode_component_bytes(mut u, std.bytes.of_str(name).view_of())
+    u
+}
+
+priv struct Target { priv tid: u64, priv path: str, priv file_path: str, priv offset: u64, priv len: u64, priv piece_len: u64 }
+
+priv fn locate(shelf: Shared<Mutex<globin.bus.Shelf>>, hash: str, file: u64) -> Option<Target> {
+    Shared.with_mutex(shelf, { mut s =>
+        let out: Option<Target> = .None
+        for m in s.items {
+            if m.hash != hash || file >= m.layout.files.len() { continue }
+            let f = m.layout.files[file]
+            if f.pad { continue }
+            out = .Some(Target { tid: m.id, path: globin.disk.full_path(m.layout.dir, f.path), file_path: f.path.clone(), offset: f.offset, len: f.len, piece_len: m.layout.piece_len })
+        }
+        out
+    })
+}
+
+/// How many verified bytes follow torrent offset `at`, up to `max`. `None` once the torrent is gone.
+priv fn verified_from(shelf: Shared<Mutex<globin.bus.Shelf>>, tid: u64, at: u64, max: u64) -> Option<u64> {
+    Shared.with_mutex(shelf, { mut s =>
+        let out: Option<u64> = .None
+        for m in s.items {
+            if m.id != tid { continue }
+            let pos = at
+            while m.ready && pos < at + max && m.have.get(pos / m.layout.piece_len) { pos = (pos / m.layout.piece_len + 1) * m.layout.piece_len }
+            out = .Some(std.num.min(pos - at, max))
+        }
+        out
+    })
+}
+
+priv linear struct Client { priv fd: std.os.Fd, priv poller: std.sys.Poller, priv rx: std.bytes.Bytes }
+
+/// Sends everything, waiting for a paused player as long as it stays connected.
+priv fn Client.put(mut c: Client, b: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let at: u64 = 0
+    let evs: Vec<std.sys.PollEvent> = []
+    while at < b.len() {
+        match (try std.sys.Net.send_from(c.fd, b, at)) {
+            .Ok(n) => at += n
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return false }
+                let _ = try std.sys.Poll.wait(mut c.poller, mut evs, .Some(1_000_000_000))
+                for ev in evs { if ev.hangup || ev.error { return false } }
+            }
+        }
+    }
+    true
+}
+
+/// Whether the player hung up. Anything it sends early is kept for the next request.
+priv fn Client.gone(mut c: Client) -> bool needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(c.fd, mut c.rx, 4096)) {
+        .Ok(n) => n == 0 || c.rx.len() > 65536
+        .Err(e) => !(e.kind is .WouldBlock)
+    }
+}
+
+priv fn Client.reply(mut c: Client, status: str, extra: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    c.put(std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 $status\r\n${extra}Content-Length: 0\r\n\r\n")))
+}
+
+/// Waits for one request head.
+priv fn Client.head(mut c: Client) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let end = std.sys.Clock.now() + 30_000_000_000
+    loop {
+        let v = c.rx.view_of()
+        let i: u64 = 0
+        while i + 4 <= v.len() {
+            if v[i] == '\r' && v[i + 1] == '\n' && v[i + 2] == '\r' && v[i + 3] == '\n' {
+                let h = std.bytes.to_str(v[0..i]) ?? return .None
+                let out = h.clone()
+                c.rx.consume(i + 4)
+                return .Some(out)
+            }
+            i += 1
+        }
+        if c.rx.len() > 16384 || std.sys.Clock.now() > end { return .None }
+        if c.gone() { return .None }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// Handles one player connection until it closes.
+priv fn talk(mut c: Client, id: u64, port: u16, token: str, to: globin.bus.Handle, shelf: Shared<Mutex<globin.bus.Shelf>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    loop {
+        let head = c.head() ?? break
+        let r = parse_request(head) ?? break
+        // A web page can point its own domain at 127.0.0.1; its Host header gives it away.
+        if r.host != "127.0.0.1:$port" && r.host != "localhost:$port" { let _ = c.reply("403 Forbidden", ""); break }
+        let parts = r.path.split("/")
+        if parts.len() < 4 || !std.crypto.ct_eq(std.bytes.of_str(parts[1]).view_of(), std.bytes.of_str(token).view_of()) { let _ = c.reply("404 Not Found", ""); break }
+        if r.method == "POST" && parts[2] == "add" {
+            // Another copy of Globin was started with a link; it hands it to us.
+            let link = ""
+            if (try std.url.decode_component(parts[3], mut link)).is_ok() { to.cmd(.Open { link }) }
+            if !c.reply("200 OK", "") { break }
+            continue
+        }
+        if r.method != "GET" && r.method != "HEAD" { if !c.reply("405 Method Not Allowed", "Allow: GET, HEAD\r\n") { break }; continue }
+        let file = number(parts[3]) ?? std.u64.MAX
+        let .Some(t) = locate(shelf, parts[2], file) else { if !c.reply("404 Not Found", "") { break }; continue }
+        let from: u64 = 0
+        let end = t.len
+        let status = "200 OK"
+        let extra = ""
+        match parse_range(r.range, t.len) {
+            .Whole => {}
+            .Part { from: a, to: b } => { from = a; end = b; status = "206 Partial Content"; extra = "Content-Range: bytes $a-${b - 1}/${t.len}\r\n" }
+            .Bad => { if !c.reply("416 Range Not Satisfiable", "Content-Range: bytes */${t.len}\r\n") { break }; continue }
+        }
+        let h = "HTTP/1.1 $status\r\nContent-Type: ${content_type(t.file_path)}\r\nAccept-Ranges: bytes\r\n${extra}Content-Length: ${end - from}\r\nCache-Control: no-store\r\n\r\n"
+        if !c.put(std.bytes.Bytes.from_vec(std.bytes.of_str(h))) { break }
+        if r.method == "HEAD" { continue }
+        if !c.body(id, t, from, end, to, shelf) { break }
+        if r.close { break }
+    }
+}
+
+priv fn Client.body(mut c: Client, id: u64, t: Target, start: u64, end: u64, to: globin.bus.Handle, shelf: Shared<Mutex<globin.bus.Shelf>>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let pos = start
+    let ok = true
+    let fd: Option<std.os.Fd> = .None
+    let told: u64 = std.u64.MAX
+    let told_ns: u64 = 0
+    let moved_ns = std.sys.Clock.now()
+    let buf = std.bytes.Bytes.new()
+    while pos < end {
+        let now = std.sys.Clock.now()
+        let piece = (t.offset + pos) / t.piece_len
+        if piece != told || now > told_ns + 5_000_000_000 {
+            told = piece
+            told_ns = now
+            to.cmd(.Window { id: t.tid, window: id, from: t.offset + pos, to: t.offset + end })
+        }
+        let .Some(n) = verified_from(shelf, t.tid, t.offset + pos, std.num.min(CHUNK, end - pos)) else { ok = false; break }
+        if n == 0 {
+            if c.gone() || now > moved_ns + STALL_NS { ok = false; break }
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
+        if fd is .None {
+            let opened = (try std.sys.Fs.open(t.path, .Read)).ok()
+            let none = std.mem.replace(mut fd, move opened)
+            if move none is .Some(x) { std.sys.Fs.close_quiet(move x) }
+        }
+        buf.clear()
+        let got: u64 = 0
+        if fd is .Some(f) { got = (try std.sys.Fs.read_at(f, pos, n, mut buf)).ok() ?? 0 }
+        if got == 0 || !c.put(buf) { ok = false; break }
+        pos += got
+        moved_ns = std.sys.Clock.now()
+    }
+    if move fd is .Some(f) { std.sys.Fs.close_quiet(move f) }
+    to.cmd(.Window { id: t.tid, window: id, from: 0, to: 0 })
+    ok
+}
+
+/// One player connection, start to finish.
+priv fn session(move fd: std.os.Fd, id: u64, port: u16, token: str, move to: globin.bus.Handle, move shelf: Shared<Mutex<globin.bus.Shelf>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    match move (try std.sys.Poll.open()) {
+        .Ok(p) => {
+            let c = Client { fd: move fd, poller: move p, rx: std.bytes.Bytes.new() }
+            let _ = try std.sys.Poll.register_fd(mut c.poller, std.os.Fd.borrow(c.fd), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))
+            talk(mut c, id, port, token, to, shelf)
+            let Client { fd: f, poller, .. } = move c
+            let _ = try std.sys.Poll.close(mut poller)
+            std.sys.Net.close_quiet(move f)
+        }
+        .Err(_) => std.sys.Net.close_quiet(move fd)
+    }
+    to.release()
+    Shared.release_mutex(move shelf)
+}
+
+/// Accepts players until the process ends or `stop` is set.
+pub fn serve(move listener: std.os.Fd, port: u16, token: str, move to: globin.bus.Handle, move shelf: Shared<Mutex<globin.bus.Shelf>>, move stop: Shared<Mutex<bool>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Threads } {
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    let id: u64 = 0
+    while !Shared.with_mutex(stop, { mut s => s }) {
+        let i: u64 = 0
+        while i < threads.len_linear() {
+            if threads[i].is_finished() { if (try threads.swap_remove(i)).ok() is .Some(t) { std.sys.Thread.join(move t) } } else { i += 1 }
+        }
+        let .Ok(fd) = move (try std.sys.Net.accept_nonblocking(listener)) else { std.sys.Clock.sleep(std.time.millis(10)); continue }
+        if threads.len_linear() >= 32 { std.sys.Net.close_quiet(move fd); continue }
+        id += 1
+        match move std.sys.Thread.spawn((move fd, id, port, token.clone(), to.share(), shelf.share()), { move a =>
+            let (f, n, p, k, h, s) = move a
+            session(move f, n, p, k, move h, move s)
+        }) {
+            .Ok(t) => threads.push_linear(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let (f, _, _, _, h, s) = move arg
+                std.sys.Net.close_quiet(move f)
+                h.release()
+                Shared.release_mutex(move s)
+            }
+        }
+    }
+    threads.drain_with({ move t => std.sys.Thread.join(move t) })
+    std.sys.Net.close_quiet(move listener)
+    to.release()
+    Shared.release_mutex(move shelf)
+    Shared.release_mutex(move stop)
+}

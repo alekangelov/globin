@@ -1,0 +1,170 @@
+/// Message stream encryption (MSE/PE): the obfuscated transport other clients may insist on.
+/// It hides traffic from simple filters. RC4 and a 768-bit group are what the protocol fixes;
+/// this is not real confidentiality.
+namespace globin.mse
+
+/// One RC4 stream.
+pub struct Rc4 { priv s: [u8; 256], priv i: u8 = 0, priv j: u8 = 0 }
+
+pub fn Rc4.new(key: [u8]) -> Rc4 {
+    let s: [u8; 256] = [0; 256]
+    for i in 0..256u64 { s[i] = i.to_u8() }
+    let j: u8 = 0
+    for i in 0..256u64 {
+        j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()])
+        let t = s[i]
+        s[i] = s[j.to_u64()]
+        s[j.to_u64()] = t
+    }
+    Rc4 { s }
+}
+
+pub fn Rc4.apply(mut r: Rc4, mut d: [u8]) {
+    let i = r.i
+    let j = r.j
+    for k in 0..d.len() {
+        i = i.wrapping_add(1)
+        let a = r.s[i.to_u64()]
+        j = j.wrapping_add(a)
+        let b = r.s[j.to_u64()]
+        r.s[i.to_u64()] = b
+        r.s[j.to_u64()] = a
+        d[k] = d[k] ^ r.s[a.wrapping_add(b).to_u64()]
+    }
+    r.i = i
+    r.j = j
+}
+
+/// Both directions of an encrypted connection.
+pub struct Crypt { pub out: Rc4, pub inp: Rc4 }
+
+pub fn Crypt.seal(mut c: Crypt, mut b: std.bytes.Bytes, from: u64, to: u64) { c.out.apply(mut b.slice_mut(from, to)) }
+
+pub fn Crypt.open(mut c: Crypt, mut b: std.bytes.Bytes, from: u64, to: u64) { c.inp.apply(mut b.slice_mut(from, to)) }
+
+/// The stream for one direction (`keyA` is dialer to listener), past its first 1024 bytes.
+pub fn stream(label: str, secret: [u8], hash: globin.meta.Hash20) -> Rc4 {
+    let b = std.bytes.Bytes.new()
+    b.push_str(label)
+    b.push_bytes(secret)
+    b.push_bytes(hash.b)
+    let r = Rc4.new(globin.meta.sha1(b.view_of()).b)
+    let skip: [u8; 1024] = [0; 1024]
+    r.apply(mut skip)
+    r
+}
+
+/// SHA-1 of a label followed by bytes: the protocol's `HASH('req1', S)` and friends.
+pub fn labelled(label: str, d: [u8]) -> globin.meta.Hash20 {
+    let b = std.bytes.Bytes.new()
+    b.push_str(label)
+    b.push_bytes(d)
+    globin.meta.sha1(b.view_of())
+}
+
+// 768-bit numbers as 24 little-endian 32-bit limbs.
+priv const LIMBS: u64 = 24
+
+priv const PRIME: str = "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A63A36210000000000090563"
+
+priv fn prime() -> [u32; 24] {
+    let p: [u32; 24] = [0; 24]
+    let h = std.bytes.of_str(PRIME)
+    for i in 0..192u64 {
+        let c = h[i]
+        let v = if c <= '9' { c - '0' } else { c - 'A' + 10 }
+        let bit = (191 - i) * 4
+        p[bit / 32] = p[bit / 32] | (v.to_u32() << (bit % 32).to_u32())
+    }
+    p
+}
+
+priv fn load(d: [u8]) -> [u32; 24] {
+    let n: [u32; 24] = [0; 24]
+    for i in 0..LIMBS { n[i] = globin.wire.be32(d, 92 - i * 4) }
+    n
+}
+
+/// Montgomery product `a * b / 2^768 mod p`.
+priv fn mont(a: [u32; 24], b: [u32; 24], p: [u32; 24], inv: u32) -> [u32; 24] {
+    let t: [u32; 26] = [0; 26]
+    for i in 0..LIMBS {
+        let carry: u64 = 0
+        let x = a[i].to_u64()
+        for j in 0..LIMBS {
+            let v = x * b[j].to_u64() + t[j].to_u64() + carry
+            t[j] = (v & 0xFFFF_FFFF).to_u32()
+            carry = v >> 32
+        }
+        let v = t[24].to_u64() + carry
+        t[24] = (v & 0xFFFF_FFFF).to_u32()
+        t[25] = (v >> 32).to_u32()
+        let m = t[0].wrapping_mul(inv).to_u64()
+        carry = (m * p[0].to_u64() + t[0].to_u64()) >> 32
+        for j in 1..LIMBS {
+            let w = m * p[j].to_u64() + t[j].to_u64() + carry
+            t[j - 1] = (w & 0xFFFF_FFFF).to_u32()
+            carry = w >> 32
+        }
+        let w = t[24].to_u64() + carry
+        t[23] = (w & 0xFFFF_FFFF).to_u32()
+        t[24] = t[25] + (w >> 32).to_u32()
+    }
+    let r: [u32; 24] = [0; 24]
+    let borrow: u64 = 0
+    for i in 0..LIMBS {
+        let v = t[i].to_u64() + 0x1_0000_0000 - p[i].to_u64() - borrow
+        r[i] = (v & 0xFFFF_FFFF).to_u32()
+        borrow = 1 - (v >> 32)
+    }
+    if t[24].to_u64() < borrow { for i in 0..LIMBS { r[i] = t[i] } }
+    r
+}
+
+/// Doubles `a` modulo `p`.
+priv fn double(a: [u32; 24], p: [u32; 24]) -> [u32; 24] {
+    let d: [u32; 24] = [0; 24]
+    let top: u32 = 0
+    for i in 0..LIMBS { d[i] = (a[i] << 1) | top; top = a[i] >> 31 }
+    let r: [u32; 24] = [0; 24]
+    let borrow: u64 = 0
+    for i in 0..LIMBS {
+        let v = d[i].to_u64() + 0x1_0000_0000 - p[i].to_u64() - borrow
+        r[i] = (v & 0xFFFF_FFFF).to_u32()
+        borrow = 1 - (v >> 32)
+    }
+    if top.to_u64() < borrow { d } else { r }
+}
+
+/// `base ^ exp mod p` for a 96-byte base and a 20-byte exponent, as 96 bytes.
+pub fn modpow(base: [u8], exp: [u8]) -> Vec<u8> {
+    let p = prime()
+    // -1/p[0] mod 2^32 by Newton's method.
+    let x: u32 = 1
+    for _ in 0..5u64 { x = x.wrapping_mul(2u32.wrapping_sub(p[0].wrapping_mul(x))) }
+    let inv = 0u32.wrapping_sub(x)
+    // R mod p and R^2 mod p by doubling.
+    let one: [u32; 24] = [0; 24]
+    one[0] = 1
+    let r1 = one
+    for _ in 0..768u64 { r1 = double(r1, p) }
+    let r2 = r1
+    for _ in 0..768u64 { r2 = double(r2, p) }
+    let b = mont(load(base), r2, p, inv)
+    let acc = r1
+    for i in 0..exp.len() * 8 {
+        acc = mont(acc, acc, p, inv)
+        if ((exp[i / 8] >> (7 - i % 8).to_u8()) & 1) == 1 { acc = mont(acc, b, p, inv) }
+    }
+    acc = mont(acc, one, p, inv)
+    let out = std.bytes.Bytes.new()
+    for i in 0..LIMBS { out.push_u32_be(acc[23 - i]) }
+    out.into_vec()
+}
+
+/// Our public key for a private exponent.
+pub fn public_key(exp: [u8]) -> Vec<u8> {
+    let g: [u8; 96] = [0; 96]
+    g[95] = 2
+    modpow(g, exp)
+}

@@ -1,0 +1,1158 @@
+/// The engine's slower half: extensions, metadata, trackers, DHT, choking, upkeep, saving, and the
+/// loop that drives it all.
+namespace globin.engine
+
+priv const META_BLOCK: u64 = 16384
+priv const MAX_META: u64 = 33_554_432
+priv const MAX_KNOWN: u64 = 3000
+priv const READER_TTL: u64 = 30_000_000_000
+/// How far ahead of a player to fetch.
+priv const READ_AHEAD: u64 = 50_331_648
+
+// ---------------------------------------------------------------- extension messages
+
+pub fn Engine.on_extended(mut e: Engine, c: u64, t: u64, id: u8, body: [u8]) -> bool {
+    let at: u64 = 0
+    let v = globin.bencode.parse_prefix(body, mut at) ?? return id != 0
+    if id == 0 {
+        if v.field("m") is .Some(m) {
+            e.conns[c].ut_metadata = ext_id(m, "ut_metadata")
+            e.conns[c].ut_pex = ext_id(m, "ut_pex")
+        }
+        if v.uint("reqq") is .Some(q) { e.conns[c].reqq = std.num.clamp<u64>(q, 8, 2000) }
+        if v.uint("upload_only") == Option.Some(1) { e.conns[c].upload_only = true }
+        if v.text("v") is .Some(name) { if name.len() < 60 { e.conns[c].client = name.clone() } }
+        if e.ts[t].info is .None && e.ts[t].meta.size == 0 {
+            let size = v.uint("metadata_size") ?? 0
+            if size > 0 && size <= MAX_META {
+                let n = (size + META_BLOCK - 1) / META_BLOCK
+                e.ts[t].meta = MetaFetch { size, data: std.bytes.Bytes.zeroed(size), got: Vec.filled<bool>(n, false), asked_ns: Vec.filled<u64>(n, 0) }
+            }
+        }
+        e.ask_metadata(c, t)
+        return true
+    }
+    if id == globin.wire.EXT_METADATA { e.on_metadata(c, t, v, body[at..]); return true }
+    if id == globin.wire.EXT_PEX && !e.is_private(t) {
+        let found: Vec<std.sys.SocketAddr> = []
+        if v.bytes("added") is .Some(raw) { globin.wire.read_compact(raw.view_of(), false, mut found) }
+        if v.bytes("added6") is .Some(raw) { globin.wire.read_compact(raw.view_of(), true, mut found) }
+        found.truncate(200)
+        e.learn(t, found)
+    }
+    true
+}
+
+priv fn ext_id(m: globin.bencode.Value, key: str) -> u8 {
+    let n = m.uint(key) ?? 0
+    if n < 256 { n.to_u8() } else { 0 }
+}
+
+/// Asks a peer for missing parts of the info dictionary.
+priv fn Engine.ask_metadata(mut e: Engine, c: u64, t: u64) {
+    if e.ts[t].info is .Some(_) { return }
+    let id = e.conns[c].ut_metadata
+    if id == 0 { return }
+    let sent: u64 = 0
+    for i in 0..e.ts[t].meta.got.len() {
+        if sent >= 4 { return }
+        if e.ts[t].meta.got[i] { continue }
+        let asked = e.ts[t].meta.asked_ns[i]
+        if asked != 0 && e.now < asked + 3 * SEC { continue }
+        e.ts[t].meta.asked_ns[i] = e.now
+        let b = std.bytes.Bytes.new()
+        b.push_str("d8:msg_typei0e5:piece")
+        globin.bencode.put_int(mut b, i.to_i64())
+        b.push_str("e")
+        let m = std.bytes.Bytes.new()
+        globin.wire.extended(mut m, id, b.view_of())
+        e.send(c, m.view_of())
+        sent += 1
+    }
+}
+
+priv fn Engine.on_metadata(mut e: Engine, c: u64, t: u64, v: globin.bencode.Value, data: [u8]) {
+    let kind = v.uint("msg_type") ?? return
+    let i = v.uint("piece") ?? return
+    if kind == 0 {
+        let id = e.conns[c].ut_metadata
+        if id == 0 { return }
+        let b = std.bytes.Bytes.new()
+        let served = false
+        if e.ts[t].info is .Some(info) {
+            let size = info.raw.len()
+            if i < (size + META_BLOCK - 1) / META_BLOCK {
+                served = true
+                b.push_str("d8:msg_typei1e5:piece")
+                globin.bencode.put_int(mut b, i.to_i64())
+                b.push_str("10:total_size")
+                globin.bencode.put_int(mut b, size.to_i64())
+                b.push_str("e")
+                b.push_bytes(info.raw.view_of()[i * META_BLOCK..std.num.min(size, (i + 1) * META_BLOCK)])
+            }
+        }
+        if !served {
+            b.push_str("d8:msg_typei2e5:piece")
+            globin.bencode.put_int(mut b, i.to_i64())
+            b.push_str("e")
+        }
+        let m = std.bytes.Bytes.new()
+        globin.wire.extended(mut m, id, b.view_of())
+        e.send(c, m.view_of())
+        return
+    }
+    if kind != 1 || e.ts[t].info is .Some(_) || i >= e.ts[t].meta.got.len() || e.ts[t].meta.got[i] { return }
+    let want = std.num.min(META_BLOCK, e.ts[t].meta.size - i * META_BLOCK)
+    if data.len() != want { return }
+    e.ts[t].meta.data.copy_from_slice(i * META_BLOCK, data, 0, want)
+    e.ts[t].meta.got[i] = true
+    if !e.ts[t].meta.got.all({ g => g }) { e.ask_metadata(c, t); return }
+    let raw = std.mem.replace(mut e.ts[t].meta, MetaFetch {}).data
+    // Someone lied: start over with whichever peer answers next.
+    if globin.meta.sha1(raw.view_of()) != e.ts[t].hash { return }
+    match (try globin.meta.parse_info(raw.view_of())) {
+        .Ok(info) => e.install(t, info, .None)
+        .Err(_) => { e.ts[t].error = "This torrent's metadata cannot be used" }
+    }
+}
+
+// ---------------------------------------------------------------- torrents
+
+priv fn layout_of(t: Torrent, info: globin.meta.Info) -> globin.disk.Layout {
+    globin.disk.Layout { dir: t.dir.clone(), files: info.files.clone(), hashes: info.hashes.clone(), piece_len: info.piece_len, total: info.total }
+}
+
+/// The torrent's metadata is known: set up storage and check what is on disk. `have` is a trusted
+/// bitfield from the last run.
+priv fn Engine.install(mut e: Engine, t: u64, info: globin.meta.Info, have: Option<Vec<u8>>) {
+    let n = info.pieces()
+    let seed = e.random()
+    e.ts[t].name = info.name.clone()
+    e.ts[t].pick = globin.picker.Picker.new(n, info.piece_len, info.total, seed)
+    e.ts[t].pick.sequential = e.ts[t].sequential
+    if e.ts[t].file_prio.len() != info.files.len() { e.ts[t].file_prio = Vec.filled<u8>(info.files.len(), 1) }
+    let tid = e.ts[t].id
+    for w in 0..e.disks.len_linear() {
+        let _ = e.disks[w].send(.Open { tid, layout: layout_of(e.ts[t], info), create_empty: w == 0 })
+    }
+    e.ts[t].info = .Some(info.clone())
+    if have is .Some(raw) {
+        if globin.bits.Bits.from_wire(n, raw.view_of()) is .Some(b) { e.ts[t].pick.have = b }
+        else { e.start_check(t) }
+    } else { e.start_check(t) }
+    e.apply_prio(t)
+    e.shelve(t)
+    e.ts[t].dirty = true
+    e.ts[t].finished = !e.ts[t].checking && e.ts[t].pick.left == 0
+    // Peers that connected while we knew nothing about the torrent.
+    for c in 0..e.conns.len() {
+        if e.conns[c].dead || e.conns[c].tid != tid || e.conns[c].stage != Stage.Live { continue }
+        let bits = globin.bits.Bits.new(n)
+        if e.conns[c].early_all { bits = globin.bits.Bits.full(n) }
+        else if e.conns[c].early.len() > 0 { bits = globin.bits.Bits.from_wire(n, e.conns[c].early.view_of()) ?? globin.bits.Bits.new(n) }
+        for i in e.conns[c].early_have { bits.set(i.to_u64(), true) }
+        e.conns[c].early = []
+        e.conns[c].early_have = []
+        e.ts[t].pick.add_peer(bits)
+        e.conns[c].has = bits
+        e.interest(c, t)
+    }
+}
+
+/// Publishes the torrent to the stream server.
+priv fn Engine.shelve(mut e: Engine, t: u64) {
+    let .Some(info) = e.ts[t].info else { return }
+    let id = e.ts[t].id
+    let m = globin.bus.Media { id, hash: e.ts[t].hash.hex(), layout: layout_of(e.ts[t], info), have: e.ts[t].pick.have.clone(), ready: !e.ts[t].checking }
+    Shared.with_mutex(e.shelf, { mut s =>
+        s.items.retain({ x => x.id != id })
+        s.items.push(m)
+    })
+}
+
+priv fn Engine.start_check(mut e: Engine, t: u64) {
+    e.ts[t].checking = true
+    e.ts[t].check_next = 0
+    e.ts[t].check_done = 0
+    e.ts[t].pick.have = globin.bits.Bits.new(e.ts[t].pick.n)
+}
+
+priv fn Engine.pump_checks(mut e: Engine, t: u64) {
+    let w = e.disks.len_linear()
+    let tid = e.ts[t].id
+    while e.ts[t].check_next < e.ts[t].pick.n && e.ts[t].check_due < w * 3 {
+        let piece = e.ts[t].check_next
+        let _ = e.disks[piece % w].send(.Check { tid, piece })
+        e.ts[t].check_next += 1
+        e.ts[t].check_due += 1
+    }
+    if e.ts[t].check_due == 0 && e.ts[t].check_next >= e.ts[t].pick.n {
+        e.ts[t].checking = false
+        e.ts[t].pick.recount()
+        e.ts[t].finished = e.ts[t].pick.left == 0
+        e.ts[t].dirty = true
+        e.shelve(t)
+        for c in 0..e.conns.len() {
+            if e.conns[c].dead || e.conns[c].tid != tid || e.conns[c].stage != Stage.Live { continue }
+            // They were told we had nothing, so catch them up.
+            let b = std.bytes.Bytes.new()
+            for i in 0..e.ts[t].pick.n { if e.ts[t].pick.have.get(i) { globin.wire.have(mut b, i.to_u32()) } }
+            e.send(c, b.view_of())
+            e.interest(c, t)
+            e.ask(c)
+        }
+    }
+}
+
+/// Turns file priorities into piece priorities.
+priv fn Engine.apply_prio(mut e: Engine, t: u64) {
+    let .Some(info) = e.ts[t].info else { return }
+    let pr = Vec.filled<u8>(e.ts[t].pick.n, 0)
+    for f in 0..info.files.len() {
+        let p = e.ts[t].file_prio[f]
+        let len = info.files[f].len
+        if p == 0 || len == 0 || info.files[f].pad { continue }
+        let a = info.files[f].offset / info.piece_len
+        let b = (info.files[f].offset + len - 1) / info.piece_len
+        for i in a..b + 1 { pr[i] = std.num.max(pr[i], p) }
+        // Players open a file by reading both ends.
+        if e.ts[t].sequential { pr[a] = 3; pr[b] = 3 }
+    }
+    e.ts[t].pick.prio = move pr
+    for i in 0..e.ts[t].pick.n { if e.ts[t].pick.prio[i] == 0 && !e.ts[t].pick.in_any_window(i) { e.ts[t].pick.abandon(i) } }
+    e.ts[t].pick.recount()
+    if e.ts[t].pick.left > 0 { e.ts[t].finished = false }
+    for c in 0..e.conns.len() {
+        if !e.conns[c].dead && e.conns[c].tid == e.ts[t].id && e.conns[c].stage == Stage.Live { e.interest(c, t) }
+    }
+}
+
+pub fn Engine.add(mut e: Engine, hash: globin.meta.Hash20, name: str, dir: str, paused: bool, trackers: Vec<str>, web: Vec<str>) -> Option<u64> {
+    if e.ts.any({ t => t.hash == hash }) { e.say("$name is already in the list"); return .None }
+    let id = e.next_tid
+    e.next_tid += 1
+    let t = Torrent { id, hash, name: name.clone(), dir: dir.clone(), paused }
+    for u in trackers { t.add_tracker(u) }
+    for u in web { if u.starts_with("http://") || u.starts_with("https://") { t.web.push(WebSeed { url: u.clone() }) } }
+    e.ts.push(move t)
+    .Some(e.ts.len() - 1)
+}
+
+priv fn Torrent.add_tracker(mut t: Torrent, url: str) {
+    if t.trackers.len() >= 60 || t.trackers.any({ x => x.url == url }) { return }
+    if url.starts_with("udp://") { t.trackers.push(Tracker { url: url.clone(), udp: true }) }
+    else if url.starts_with("http://") || url.starts_with("https://") { t.trackers.push(Tracker { url: url.clone() }) }
+}
+
+/// Remembers addresses to dial.
+pub fn Engine.learn(mut e: Engine, t: u64, addrs: Vec<std.sys.SocketAddr>) {
+    for a in addrs {
+        if e.ts[t].known.len() >= MAX_KNOWN { return }
+        if !e.cfg.allow_local && !globin.wire.dialable(a) { continue }
+        if a.port() == 0 || e.ts[t].known.any({ k => k.addr == a }) { continue }
+        e.ts[t].known.push(Known { addr: a })
+    }
+}
+
+priv fn Engine.drop_conns(mut e: Engine, tid: u64) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    for c in 0..e.conns.len() { if !e.conns[c].dead && e.conns[c].tid == tid { e.hang_up(c) } }
+    if e.find(tid) is .Some(t) { for k in 0..e.ts[t].known.len() { e.ts[t].known[k].next_ns = 0 } }
+}
+
+pub fn Engine.command(mut e: Engine, cmd: globin.bus.Cmd) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    match cmd {
+        .AddFile { data, dir, paused } => {
+            match (try globin.meta.parse_torrent(data.view_of())) {
+                .Ok(tor) => {
+                    if e.add(tor.info.hash, tor.info.name, dir, paused, tor.trackers, tor.web_seeds) is .Some(t) { e.install(t, tor.info, .None) }
+                }
+                .Err(err) => e.say(match err {
+                    .V2Only => "That torrent is BitTorrent v2 only, which Globin cannot download yet"
+                    _ => "That file is not a valid torrent"
+                })
+            }
+        }
+        .AddMagnet { link, dir, paused } => {
+            match (try globin.meta.parse_magnet(link)) {
+                .Ok(m) => {
+                    if e.add(m.hash, m.name, dir, paused, m.trackers, m.web_seeds) is .Some(t) {
+                        let found: Vec<std.sys.SocketAddr> = []
+                        for p in m.peers { if (try std.sys.SocketAddr.parse(p)).ok() is .Some(a) { found.push(a) } }
+                        e.learn(t, found)
+                    }
+                }
+                .Err(_) => e.say("That magnet link is not valid")
+            }
+        }
+        .Pause { id } => {
+            if e.find(id) is .Some(t) {
+                e.farewell(t)
+                e.ts[t].paused = true
+                e.ts[t].dirty = true
+                e.drop_conns(id)
+            }
+        }
+        .Resume { id } => {
+            if e.find(id) is .Some(t) {
+                e.ts[t].paused = false
+                e.ts[t].error = ""
+                e.ts[t].dirty = true
+                for k in 0..e.ts[t].trackers.len() { e.ts[t].trackers[k].next_ns = 0; e.ts[t].trackers[k].what = .Started }
+            }
+        }
+        .Remove { id, files } => {
+            if e.find(id) is .Some(t) {
+                e.farewell(t)
+                e.drop_conns(id)
+                e.ts[t].delete = files
+                e.ts[t].closing = e.disks.len_linear()
+                for w in 0..e.disks.len_linear() { let _ = e.disks[w].send(.Close { tid: id }) }
+                Shared.with_mutex(e.shelf, { mut s => s.items.retain({ x => x.id != id }) })
+                let _ = try std.sys.Fs.remove(e.resume_path(t))
+            }
+        }
+        .Recheck { id } => {
+            if e.find(id) is .Some(t) {
+                if e.ts[t].info is .Some(_) && !e.ts[t].checking {
+                    e.drop_conns(id)
+                    e.ts[t].error = ""
+                    e.start_check(t)
+                    e.shelve(t)
+                }
+            }
+        }
+        .Announce { id } => {
+            if e.find(id) is .Some(t) {
+                for k in 0..e.ts[t].trackers.len() { if !e.ts[t].trackers[k].busy { e.ts[t].trackers[k].next_ns = 0 } }
+                for k in 0..e.ts[t].known.len() { e.ts[t].known[k].next_ns = 0 }
+                e.ts[t].dht_ns = 0
+            }
+        }
+        .FilePrio { id, file, prio } => {
+            if e.find(id) is .Some(t) {
+                if file < e.ts[t].file_prio.len() {
+                    e.ts[t].file_prio[file] = std.num.min<u8>(prio, 2)
+                    e.apply_prio(t)
+                    e.ts[t].dirty = true
+                }
+            }
+        }
+        .Sequential { id, on } => {
+            if e.find(id) is .Some(t) {
+                e.ts[t].sequential = on
+                e.ts[t].pick.sequential = on
+                e.apply_prio(t)
+                e.ts[t].dirty = true
+            }
+        }
+        .AddPeer { id, addr } => { if e.find(id) is .Some(t) { e.ts[t].known.push(Known { addr }) } }
+        .AddTracker { id, url } => { if e.find(id) is .Some(t) { e.ts[t].add_tracker(url); e.ts[t].dirty = true } }
+        .Limits { down, up } => {
+            e.cfg.down_limit = down
+            e.cfg.up_limit = up
+            e.down_tokens = 0.0
+            e.up_tokens = 0.0
+        }
+        .Ratio { tenths } => { e.cfg.ratio = tenths }
+        .Dht { on } => { e.cfg.dht = on }
+        .Encrypt { on } => { e.cfg.encrypt = on }
+        .MapPort { on } => { e.cfg.map_port = on; e.map_ns = 0; if !on { e.mapped = "" } }
+        .Select { id } => { e.selected = id; e.publish_ns = 0 }
+        .Window { id, window, from, to } => e.set_reader(id, window, from, to)
+        .Open { link } => Shared.with_mutex(e.snap, { mut s => s.opened.push(link.clone()) })
+        .Quit => { e.quit = true }
+    }
+}
+
+priv fn Engine.set_reader(mut e: Engine, id: u64, window: u64, from: u64, to: u64) {
+    let t = e.find(id) ?? return
+    let .Some(info) = e.ts[t].info else { return }
+    e.ts[t].readers.retain({ r => r.id != window })
+    if to > from {
+        // Watching a skipped file selects it.
+        let changed = false
+        for f in 0..info.files.len() {
+            let inside = info.files[f].offset < to && info.files[f].offset + info.files[f].len > from
+            if inside && e.ts[t].file_prio[f] == 0 { e.ts[t].file_prio[f] = 1; changed = true }
+        }
+        if changed { e.apply_prio(t) }
+        e.ts[t].readers.push(Reader { id: window, from, to, seen_ns: e.now })
+    }
+    e.refresh_windows(t)
+    for c in 0..e.conns.len() { if !e.conns[c].dead && e.conns[c].tid == id { e.ask(c) } }
+}
+
+priv fn Engine.refresh_windows(mut e: Engine, t: u64) {
+    let .Some(info) = e.ts[t].info else { return }
+    let w: Vec<globin.picker.Window> = []
+    let ahead = std.num.max<u64>(READ_AHEAD / info.piece_len, 4)
+    for r in e.ts[t].readers {
+        let a = r.from / info.piece_len
+        let b = (r.to + info.piece_len - 1) / info.piece_len
+        w.push(globin.picker.Window { id: r.id, from: a, to: std.num.min(b, a + ahead) })
+    }
+    e.ts[t].pick.windows = w
+}
+
+// ---------------------------------------------------------------- worker results
+
+pub fn Engine.on_disk(mut e: Engine, move d: globin.disk.Done) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    match move d {
+        .Read { tid, conn, len, data, ok } => e.on_read(tid, conn, len, move data, ok)
+        .Written { tid, piece, ok, error, buf } => {
+            let t = e.find(tid) ?? return
+            e.ts[t].backlog = std.u64.saturating_sub(e.ts[t].backlog, buf.len())
+            let size = buf.len()
+            e.ts[t].pick.recycle(move buf)
+            e.ts[t].pick.verified(piece, ok)
+            if !ok {
+                if !error.is_empty() {
+                    e.ts[t].error = error.clone()
+                    e.say("${e.ts[t].name}: $error")
+                    e.drop_conns(tid)
+                } else { e.ts[t].downloaded = std.u64.saturating_sub(e.ts[t].downloaded, size) }
+                return
+            }
+            e.ts[t].dirty = true
+            Shared.with_mutex(e.shelf, { mut s =>
+                for i in 0..s.items.len() { if s.items[i].id == tid { s.items[i].have.set(piece, true) } }
+            })
+            let b = std.bytes.Bytes.new()
+            globin.wire.have(mut b, piece.to_u32())
+            for c in 0..e.conns.len() {
+                if e.conns[c].dead || e.conns[c].tid != tid || e.conns[c].stage != Stage.Live { continue }
+                if !e.conns[c].has.get(piece) { e.send(c, b.view_of()) }
+            }
+            if e.ts[t].pick.left == 0 && !e.ts[t].finished {
+                e.ts[t].finished = true
+                e.say("${e.ts[t].name} finished downloading")
+                for k in 0..e.ts[t].trackers.len() { e.ts[t].trackers[k].what = .Completed; if !e.ts[t].trackers[k].busy { e.ts[t].trackers[k].next_ns = 0 } }
+                for c in 0..e.conns.len() { if !e.conns[c].dead && e.conns[c].tid == tid && e.conns[c].stage == Stage.Live { e.interest(c, t) } }
+                e.save_ns = 0
+                e.publish()
+            }
+        }
+        .Checked { tid, piece, ok } => {
+            let t = e.find(tid) ?? return
+            if e.ts[t].check_due > 0 { e.ts[t].check_due -= 1 }
+            e.ts[t].check_done += 1
+            if ok { e.ts[t].pick.have.set(piece, true) }
+            if e.ts[t].checking { e.pump_checks(t) }
+        }
+        .Closed { tid } => {
+            let t = e.find(tid) ?? return
+            if e.ts[t].closing > 1 { e.ts[t].closing -= 1; return }
+            if e.ts[t].delete {
+                if e.ts[t].info is .Some(info) { let _ = e.disks[0].send(.Delete { tid, layout: layout_of(e.ts[t], info) }) }
+            }
+            let _ = try e.ts.remove(t)
+            e.publish_ns = 0
+        }
+    }
+}
+
+// ---------------------------------------------------------------- trackers and other helpers
+
+priv fn Engine.chore(mut e: Engine, web: bool, move c: globin.bus.Chore) {
+    let half = e.chores.len_linear() / 2
+    e.chore_next += 1
+    let at = (e.chore_next % half) + (if web { half } else { 0 })
+    let _ = e.chores[at].send(move c)
+}
+
+priv fn Engine.stats(e: Engine, t: u64) -> globin.tracker.Stats {
+    globin.tracker.Stats { up: e.ts[t].uploaded, down: e.ts[t].downloaded, left: e.ts[t].left_bytes(), port: e.port, key: e.key }
+}
+
+/// Tells trackers we are leaving. Best effort.
+priv fn Engine.farewell(mut e: Engine, t: u64) {
+    if !e.ts[t].running() { return }
+    let s = e.stats(t)
+    for k in 0..e.ts[t].trackers.len() {
+        if e.ts[t].trackers[k].udp || e.ts[t].trackers[k].what == globin.tracker.What.Started { continue }
+        let url = e.ts[t].trackers[k].url.clone()
+        let request = globin.tracker.http_url(url, e.ts[t].hash, e.id, s, .Stopped)
+        e.chore(false, .Announce { tid: 0, url, request })
+    }
+}
+
+priv fn Engine.run_trackers(mut e: Engine, t: u64) {
+    let tid = e.ts[t].id
+    for k in 0..e.ts[t].trackers.len() {
+        let udp = e.ts[t].trackers[k].udp
+        if e.ts[t].trackers[k].busy {
+            if udp && e.ts[t].trackers[k].stage != UdpStage.Resolving && e.now > e.ts[t].trackers[k].sent_ns + 5 * SEC {
+                e.ts[t].trackers[k].tries += 1
+                if e.ts[t].trackers[k].tries > 3 { e.tracker_failed(t, k, "Not responding") } else { e.udp_send(t, k) }
+            }
+            continue
+        }
+        if e.now < e.ts[t].trackers[k].next_ns { continue }
+        e.ts[t].trackers[k].busy = true
+        e.ts[t].trackers[k].status = "Contacting"
+        let url = e.ts[t].trackers[k].url.clone()
+        if udp {
+            let .Some(h) = globin.tracker.udp_host(url) else { e.tracker_failed(t, k, "Bad address"); continue }
+            e.ts[t].trackers[k].tries = 0
+            e.ts[t].trackers[k].stage = .Resolving
+            e.chore(false, .Resolve { host: h.0, port: h.1, why: .Tracker(tid) })
+        } else {
+            let s = e.stats(t)
+            let request = globin.tracker.http_url(url, e.ts[t].hash, e.id, s, e.ts[t].trackers[k].what)
+            e.chore(false, .Announce { tid, url, request })
+        }
+    }
+}
+
+priv fn Engine.udp_send(mut e: Engine, t: u64, k: u64) {
+    let .Some(to) = e.ts[t].trackers[k].addr else { return }
+    // A connection id lives for one minute, so a retry always starts from the beginning.
+    let tx = (e.random() & 0x7FFF_FFFF).to_u32()
+    e.ts[t].trackers[k].tx = tx
+    e.ts[t].trackers[k].stage = .Connecting
+    e.ts[t].trackers[k].sent_ns = e.now
+    e.udp_out.push(globin.dht.Out { to, data: globin.tracker.udp_connect(tx) })
+}
+
+priv fn Engine.tracker_failed(mut e: Engine, t: u64, k: u64, why: str) {
+    e.ts[t].trackers[k].busy = false
+    e.ts[t].trackers[k].stage = .Idle
+    e.ts[t].trackers[k].fails += 1
+    e.ts[t].trackers[k].status = why.clone()
+    let wait = std.num.min<u64>(1800, 30 << std.num.min<u32>(e.ts[t].trackers[k].fails, 6).to_u64())
+    e.ts[t].trackers[k].next_ns = e.now + wait * SEC
+}
+
+pub fn Engine.on_tracker(mut e: Engine, t: u64, k: u64, r: globin.tracker.Reply) {
+    if !r.error.is_empty() { e.tracker_failed(t, k, r.error); return }
+    e.ts[t].trackers[k].busy = false
+    e.ts[t].trackers[k].stage = .Idle
+    e.ts[t].trackers[k].fails = 0
+    e.ts[t].trackers[k].what = .None
+    e.ts[t].trackers[k].status = "Working"
+    e.ts[t].trackers[k].seeds = r.seeds
+    e.ts[t].trackers[k].leeches = r.leeches
+    // Ask again sooner while we are short of peers.
+    let wait = if e.ts[t].pick.left > 0 && e.count_conns(e.ts[t].id) < 10 { std.num.min<u64>(r.interval, 300) } else { r.interval }
+    e.ts[t].trackers[k].next_ns = e.now + wait * SEC
+    e.learn(t, r.peers)
+}
+
+pub fn Engine.on_udp(mut e: Engine, from: std.sys.SocketAddr, d: [u8]) {
+    if d.len() < 8 { return }
+    if d[0] == 'd' {
+        if !e.cfg.dht { return }
+        let found: Vec<globin.dht.Found> = []
+        e.dht.on_packet(from, d, e.now, mut e.udp_out, mut found)
+        for f in found { if e.ts.find_index({ t => t.hash == f.hash }) is .Some(t) { if !e.is_private(t) { e.learn(t, f.peers) } } }
+        return
+    }
+    let action = globin.wire.be32(d, 0)
+    let tx = globin.wire.be32(d, 4)
+    for t in 0..e.ts.len() {
+        for k in 0..e.ts[t].trackers.len() {
+            let tr = e.ts[t].trackers[k].stage
+            if e.ts[t].trackers[k].tx != tx || !e.ts[t].trackers[k].busy || e.ts[t].trackers[k].addr != Option.Some(from) { continue }
+            if action == 3 { e.tracker_failed(t, k, "Refused"); return }
+            if action == 0 && tr == UdpStage.Connecting && d.len() >= 16 {
+                let ntx = (e.random() & 0x7FFF_FFFF).to_u32()
+                let s = e.stats(t)
+                e.ts[t].trackers[k].tx = ntx
+                e.ts[t].trackers[k].stage = .Announcing
+                e.ts[t].trackers[k].sent_ns = e.now
+                e.udp_out.push(globin.dht.Out { to: from, data: globin.tracker.udp_announce(globin.wire.be64(d, 8), ntx, e.ts[t].hash, e.id, s, e.ts[t].trackers[k].what) })
+            } else if action == 1 && tr == UdpStage.Announcing { e.on_tracker(t, k, globin.tracker.parse_udp(d, false)) }
+            return
+        }
+    }
+}
+
+pub fn Engine.on_event(mut e: Engine, move ev: globin.bus.Event) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    match move ev {
+        .Cmd(c) => e.command(c)
+        .Disk(d) => e.on_disk(move d)
+        .Tracker { tid, url, reply } => {
+            let t = e.find(tid) ?? return
+            if e.ts[t].trackers.find_index({ x => x.url == url }) is .Some(k) { e.on_tracker(t, k, reply) }
+        }
+        .Resolved { host, port, addrs, why } => {
+            match why {
+                .Bootstrap => e.dht.bootstrap(addrs, e.now, mut e.udp_out)
+                .Tracker(tid) => {
+                    let t = e.find(tid) ?? return
+                    for k in 0..e.ts[t].trackers.len() {
+                        if e.ts[t].trackers[k].stage != UdpStage.Resolving { continue }
+                        if globin.tracker.udp_host(e.ts[t].trackers[k].url) != Option.Some((host.clone(), port)) { continue }
+                        // Our UDP socket is IPv4.
+                        if addrs.find_index({ a => a.is_v4() }) is .Some(i) { e.ts[t].trackers[k].addr = .Some(addrs[i]); e.udp_send(t, k) }
+                        else { e.tracker_failed(t, k, "Address not found") }
+                    }
+                }
+            }
+        }
+        .WebPiece { tid, url, piece, data, ok } => {
+            let t = e.find(tid) ?? return
+            let k = e.ts[t].web.find_index({ w => w.url == url }) ?? return
+            if e.ts[t].web[k].active > 0 { e.ts[t].web[k].active -= 1 }
+            if !ok || data.len() != e.ts[t].pick.piece_size(piece) {
+                e.ts[t].pick.unclaim(piece)
+                e.ts[t].web[k].fails += 1
+                e.ts[t].web[k].next_ns = e.now + std.num.min<u64>(600, 10 << std.num.min<u32>(e.ts[t].web[k].fails, 6).to_u64()) * SEC
+                return
+            }
+            e.ts[t].web[k].fails = 0
+            let at: u64 = 0
+            while at < data.len() {
+                let n = std.num.min(globin.picker.BLOCK, data.len() - at)
+                let got = e.ts[t].pick.store(piece, at, data.view_of()[at..at + n])
+                if got != globin.picker.Got.Unwanted { e.ts[t].downloaded += n }
+                if got == globin.picker.Got.Complete { e.submit(t, piece) }
+                at += n
+            }
+            if e.ts[t].running() { e.run_web(t) }
+        }
+        .PortMapped { ok, how } => { e.mapped = if ok && e.cfg.map_port { how } else { "" } }
+    }
+}
+
+priv fn Engine.run_web(mut e: Engine, t: u64) {
+    let .Some(info) = e.ts[t].info else { return }
+    if e.ts[t].checking || e.ts[t].pick.left == 0 || e.ts[t].backlog > MAX_BACKLOG { return }
+    if e.cfg.down_limit > 0 && e.down_tokens <= 0.0 { return }
+    let room = std.num.max<u64>(MAX_ACTIVE_BYTES / info.piece_len, 12)
+    for k in 0..e.ts[t].web.len() {
+        while e.ts[t].web[k].active < 4 && e.now >= e.ts[t].web[k].next_ns {
+            let piece = e.ts[t].pick.claim(room, e.now) ?? return
+            let url = e.ts[t].web[k].url.clone()
+            let runs: Vec<globin.bus.WebRun> = []
+            for r in globin.disk.runs(info.files, piece * info.piece_len, info.piece_size(piece)) {
+                let full = url.clone()
+                if info.files.len() > 1 || url.ends_with("/") {
+                    if !url.ends_with("/") { full.push("/") }
+                    let first = true
+                    for part in info.files[r.file].path.split("/") {
+                        if !first { full.push("/") }
+                        first = false
+                        std.url.encode_component_bytes(mut full, std.bytes.of_str(part).view_of())
+                    }
+                }
+                // An empty address stands for padding zeros.
+                if info.files[r.file].pad { full = "" }
+                runs.push(globin.bus.WebRun { url: full, at: r.at, len: r.len })
+            }
+            e.ts[t].web[k].active += 1
+            if e.cfg.down_limit > 0 { e.down_tokens -= info.piece_size(piece).to_f64() }
+            let tid = e.ts[t].id
+            e.chore(true, .WebPiece { tid, url, piece, runs: move runs })
+        }
+    }
+}
+
+// ---------------------------------------------------------------- upkeep
+
+/// Every ten seconds: unchoke whoever trades best, plus one newcomer.
+priv fn Engine.choke_round(mut e: Engine, t: u64) {
+    let tid = e.ts[t].id
+    let seeding = e.ts[t].pick.left == 0
+    e.ts[t].choke_round += 1
+    let want: Vec<(u64, f64)> = []
+    for c in 0..e.conns.len() {
+        let k = e.conns[c]
+        if k.dead || k.tid != tid || k.stage != Stage.Live { continue }
+        if !k.peer_interested { if !k.am_choking { e.set_choke(c, true) }; continue }
+        want.push((c, if seeding { k.up_rate } else { k.down_rate }))
+    }
+    want.sort_by({ a, b => if a.1 > b.1 { std.Ordering.Less } else if a.1 < b.1 { std.Ordering.Greater } else { std.Ordering.Equal } })
+    let rotate = e.ts[t].choke_round % 3 == 1
+    let open: Vec<u64> = []
+    for w in want { if open.len() < UPLOAD_SLOTS - 1 { open.push(w.0) } }
+    let lucky: Option<u64> = .None
+    if !rotate { for w in want { if e.conns[w.0].optimistic && !open.contains(w.0) { lucky = .Some(w.0) } } }
+    if lucky is .None && want.len() > open.len() {
+        lucky = .Some(want[open.len() + e.random() % (want.len() - open.len())].0)
+    }
+    if lucky is .Some(c) { open.push(c) }
+    for w in want {
+        e.conns[w.0].optimistic = lucky == Option.Some(w.0)
+        e.set_choke(w.0, !open.contains(w.0))
+    }
+}
+
+priv fn Engine.dial_more(mut e: Engine, t: u64) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let tid = e.ts[t].id
+    let mine = e.count_conns(tid)
+    let cap: u64 = if e.ts[t].finished { 60 } else { MAX_CONNS_PER_TORRENT }
+    let dialing = e.conns.count({ c => !c.dead && c.stage == Stage.Dialing })
+    let live = e.live_conns()
+    // Torrents share the dialing budget, so a popular one cannot starve the rest. Finished ones
+    // mostly wait to be called.
+    let active = std.num.max<u64>(e.ts.count({ x => x.running() && !x.finished }), 1)
+    let share: u64 = if e.ts[t].finished { 4 } else { std.num.max<u64>((MAX_DIALING - 8) / active, 6) }
+    let ours = e.conns.count({ c => !c.dead && c.stage == Stage.Dialing && c.tid == tid })
+    for k in 0..e.ts[t].known.len() {
+        if ours >= share || mine >= cap || dialing >= MAX_DIALING || live >= MAX_CONNS { return }
+        let p = e.ts[t].known[k]
+        if p.live || e.now < p.next_ns || p.fails > 8 { continue }
+        if e.dial(tid, p.addr, if e.cfg.utp_first { p.way | OVER_UDP } else { p.way }) {
+            e.ts[t].known[k].live = true
+            mine += 1
+            dialing += 1
+            ours += 1
+            live += 1
+        } else {
+            e.ts[t].known[k].fails += 1
+            e.ts[t].known[k].next_ns = e.now + 60 * SEC
+        }
+    }
+}
+
+priv fn Engine.send_pex(mut e: Engine, c: u64) {
+    e.conns[c].pex_ns = e.now + 60 * SEC
+    let tid = e.conns[c].tid
+    let added = std.bytes.Bytes.new()
+    let flags = std.bytes.Bytes.new()
+    for o in 0..e.conns.len() {
+        let k = e.conns[o]
+        if o == c || k.dead || k.tid != tid || k.incoming || k.stage != Stage.Live || flags.len() >= 50 { continue }
+        if e.conns[c].pex_sent.contains(k.addr) { continue }
+        if globin.wire.push_compact4(mut added, k.addr) { flags.push_byte(if k.has.is_full() { 2 } else { 0 }); e.conns[c].pex_sent.push(k.addr) }
+    }
+    if flags.len() == 0 { return }
+    let b = std.bytes.Bytes.new()
+    b.push_str("d5:added")
+    globin.bencode.put_bytes(mut b, added.view_of())
+    b.push_str("7:added.f")
+    globin.bencode.put_bytes(mut b, flags.view_of())
+    b.push_str("e")
+    let m = std.bytes.Bytes.new()
+    globin.wire.extended(mut m, e.conns[c].ut_pex, b.view_of())
+    e.send(c, m.view_of())
+}
+
+priv fn Engine.tend_conns(mut e: Engine) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    for c in 0..e.conns.len() {
+        if e.conns[c].dead { continue }
+        if !e.tend_utp(c) { continue }
+        let stage = e.conns[c].stage
+        if stage == Stage.Dialing { if e.now > e.conns[c].born_ns + 8 * SEC { e.hang_up(c) }; continue }
+        if stage == Stage.Handshake { if e.now > e.conns[c].born_ns + 14 * SEC { e.hang_up(c) }; continue }
+        let t = e.find(e.conns[c].tid) ?? { e.hang_up(c); continue }
+        if e.now > e.conns[c].last_rx_ns + 130 * SEC { e.hang_up(c); continue }
+        // Two seeds have nothing to say to each other.
+        if e.ts[t].complete() && e.conns[c].has.is_full() && e.now > e.conns[c].born_ns + 5 * SEC {
+            let addr = e.conns[c].addr
+            e.hang_up(c)
+            if e.ts[t].known.find_index({ k => k.addr == addr }) is .Some(k) { e.ts[t].known[k].next_ns = e.now + 1800 * SEC }
+            continue
+        }
+        if e.now > e.conns[c].last_tx_ns + 90 * SEC {
+            let zero: [u8; 4] = [0; 4]
+            e.send(c, zero)
+        }
+        if e.now > e.conns[c].last_piece_ns + 20 * SEC && e.now > (e.conns[c].reqs.oldest_ns() ?? e.now) + 20 * SEC {
+            e.conns[c].snubbed = true
+            e.return_requests(c, t)
+            e.conns[c].last_piece_ns = e.now
+        }
+        if e.ts[t].info is .None { e.ask_metadata(c, t) }
+        if e.conns[c].ut_pex != 0 && e.now > e.conns[c].pex_ns && !e.is_private(t) { e.send_pex(c) }
+        e.ask(c)
+        e.serve(c)
+        e.flush(c)
+    }
+}
+
+priv fn smooth(old: f64, bytes: u64, secs: f64) -> f64 { old * 0.6 + bytes.to_f64() / secs * 0.4 }
+
+priv fn Engine.measure(mut e: Engine) {
+    let secs = (e.now - e.rate_ns).to_f64() / 1_000_000_000.0
+    if secs < 0.5 { return }
+    e.rate_ns = e.now
+    for c in 0..e.conns.len() {
+        if e.conns[c].dead { continue }
+        e.conns[c].down_rate = smooth(e.conns[c].down_rate, e.conns[c].down_total - e.conns[c].down_mark, secs)
+        e.conns[c].up_rate = smooth(e.conns[c].up_rate, e.conns[c].up_total - e.conns[c].up_mark, secs)
+        e.conns[c].down_mark = e.conns[c].down_total
+        e.conns[c].up_mark = e.conns[c].up_total
+    }
+    for t in 0..e.ts.len() {
+        e.ts[t].down_rate = smooth(e.ts[t].down_rate, std.u64.saturating_sub(e.ts[t].downloaded, e.ts[t].down_mark), secs)
+        e.ts[t].up_rate = smooth(e.ts[t].up_rate, std.u64.saturating_sub(e.ts[t].uploaded, e.ts[t].up_mark), secs)
+        e.ts[t].down_mark = e.ts[t].downloaded
+        e.ts[t].up_mark = e.ts[t].uploaded
+    }
+}
+
+priv fn refill(tokens: f64, limit: u64, secs: f64) -> f64 { std.num.min(tokens + limit.to_f64() * secs, limit.to_f64()) }
+
+pub fn Engine.tick(mut e: Engine) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let secs = (e.now - e.token_ns).to_f64() / 1_000_000_000.0
+    e.token_ns = e.now
+    e.down_tokens = refill(e.down_tokens, e.cfg.down_limit, secs)
+    e.up_tokens = refill(e.up_tokens, e.cfg.up_limit, secs)
+    e.measure()
+    for t in 0..e.ts.len() {
+        if e.ts[t].checking && e.ts[t].closing == 0 { e.pump_checks(t) }
+        if !e.ts[t].running() { continue }
+        if e.cfg.ratio > 0 && e.ts[t].complete() && e.ts[t].uploaded * 10 >= std.num.max<u64>(e.ts[t].downloaded, e.ts[t].done_bytes()) * e.cfg.ratio {
+            let id = e.ts[t].id
+            e.farewell(t)
+            e.ts[t].paused = true
+            e.ts[t].dirty = true
+            e.drop_conns(id)
+            continue
+        }
+        let stale = e.ts[t].readers.len()
+        let now = e.now
+        e.ts[t].readers.retain({ r => now < r.seen_ns + READER_TTL })
+        if stale != e.ts[t].readers.len() { e.refresh_windows(t) }
+        e.run_trackers(t)
+        e.run_web(t)
+        if !e.ts[t].checking { e.dial_more(t) }
+        if e.now > e.ts[t].choke_ns { e.ts[t].choke_ns = e.now + 10 * SEC; e.choke_round(t) }
+        if e.cfg.dht && !e.is_private(t) && e.now > e.ts[t].dht_ns && e.dht.nodes.len() > 3 {
+            let short = e.ts[t].pick.left > 0 && e.count_conns(e.ts[t].id) < 20
+            e.ts[t].dht_ns = e.now + (if short { 60 } else { 900 }) * SEC
+            e.dht.search(e.ts[t].hash, e.port, e.now)
+        }
+    }
+    e.tend_conns()
+    // The router forgets the port after two hours.
+    if e.cfg.map_port && e.now >= e.map_ns {
+        e.map_ns = e.now + 3000 * SEC
+        e.chore(false, .MapPort { port: e.port })
+    }
+    if e.cfg.dht {
+        if e.dht.nodes.len() < 8 && e.now > e.dht_boot_ns {
+            e.dht_boot_ns = e.now + 30 * SEC
+            for h in ["dht.libtorrent.org:25401", "router.bittorrent.com:6881", "dht.transmissionbt.com:6881", "router.utorrent.com:6881"] {
+                let cut = h.find(":") ?? 0
+                e.chore(false, .Resolve { host: h[0..cut].clone(), port: if h.ends_with("25401") { 25401 } else { 6881 }, why: .Bootstrap })
+            }
+        }
+        e.dht.tick(e.now, mut e.udp_out)
+    }
+    if e.now > e.publish_ns { e.publish_ns = e.now + 250 * MS; e.publish() }
+    if e.now > e.save_ns { e.save_ns = e.now + 10 * SEC; e.save() }
+}
+
+// ---------------------------------------------------------------- what others see
+
+priv fn phase_of(t: Torrent) -> globin.bus.Phase {
+    if !t.error.is_empty() { return .Failed }
+    if t.checking { return .Checking }
+    if t.paused { return .Paused }
+    if t.info is .None { return .Metadata }
+    if t.pick.left == 0 { .Seeding } else { .Downloading }
+}
+
+priv fn Engine.row(e: Engine, t: u64) -> globin.bus.Row {
+    let x = e.ts[t]
+    let wanted: u64 = 0
+    let total: u64 = 0
+    let done: u64 = 0
+    let pl: u64 = 1
+    if x.info is .Some(info) {
+        total = info.total
+        pl = info.piece_len
+        for p in 0..x.pick.n {
+            if x.pick.prio[p] == 0 { continue }
+            let s = info.piece_size(p)
+            wanted += s
+            if x.pick.have.get(p) { done += s }
+        }
+    }
+    let seeds: u64 = 0
+    let peers: u64 = 0
+    for c in e.conns {
+        if c.dead || c.tid != x.id || c.stage != Stage.Live { continue }
+        peers += 1
+        if c.has.n > 0 && c.has.is_full() { seeds += 1 }
+    }
+    let known: u64 = 0
+    for tr in x.trackers { known = std.num.max(known, tr.seeds + tr.leeches) }
+    globin.bus.Row {
+        id: x.id, hash: x.hash.hex(), name: x.name.clone(), phase: phase_of(x), error: x.error.clone()
+        total, wanted, done
+        down: x.down_rate.to_u64(), up: x.up_rate.to_u64(), downloaded: x.downloaded, uploaded: x.uploaded
+        peers, seeds, known: std.num.max(known, x.known.len())
+        checked: x.check_done, pieces: x.pick.n
+        sequential: x.sequential, streaming: x.readers.len() > 0, dir: x.dir.clone()
+        magnet: globin.meta.magnet_link(x.hash, x.name, x.trackers.map({ y => y.url.clone() }))
+    }
+}
+
+priv fn Engine.detail(e: Engine, t: u64) -> globin.bus.Detail {
+    let d = globin.bus.Detail { id: e.ts[t].id }
+    if e.ts[t].info is .Some(info) {
+        for f in 0..info.files.len() {
+            if info.files[f].pad { continue }
+            let len = info.files[f].len
+            let done: u64 = 0
+            if len > 0 {
+                let from = info.files[f].offset
+                for p in from / info.piece_len..(from + len - 1) / info.piece_len + 1 {
+                    if !e.ts[t].pick.have.get(p) { continue }
+                    let a = std.num.max(from, p * info.piece_len)
+                    let b = std.num.min(from + len, (p + 1) * info.piece_len)
+                    done += b - a
+                }
+            }
+            d.files.push(globin.bus.FileRow { path: info.files[f].path.clone(), len, done, prio: e.ts[t].file_prio[f], index: f })
+        }
+        let n = e.ts[t].pick.n
+        let cells = std.num.min<u64>(n, 240)
+        for i in 0..cells {
+            let a = i * n / cells
+            let b = std.num.max((i + 1) * n / cells, a + 1)
+            let have: u64 = 0
+            for p in a..b { if e.ts[t].pick.have.get(p) { have += 1 } }
+            d.map.push((have * 255 / (b - a)).to_u8())
+        }
+    }
+    for c in e.conns {
+        if c.dead || c.tid != e.ts[t].id || c.stage != Stage.Live { continue }
+        let flags = ""
+        if c.am_interested && !c.peer_choking { flags.push("D") }
+        if c.peer_interested && !c.am_choking { flags.push("U") }
+        if c.optimistic { flags.push("O") }
+        if c.snubbed { flags.push("S") }
+        if c.shake is .Some(_) || c.crypt is .Some(_) || c.veil { flags.push("E") }
+        if c.utp is .Some(_) { flags.push("P") }
+        if c.incoming { flags.push("I") }
+        d.peers.push(globin.bus.PeerRow {
+            addr: if c.incoming { "Incoming" } else { c.addr.text() }
+            client: c.client.clone(), down: c.down_rate.to_u64(), up: c.up_rate.to_u64()
+            progress: if c.has.n == 0 { 0.0 } else { (c.has.count.to_f64() / c.has.n.to_f64()).to_f32() }
+            flags
+        })
+    }
+    for tr in e.ts[t].trackers { d.trackers.push(globin.bus.TrackerRow { url: tr.url.clone(), status: tr.status.clone(), seeds: tr.seeds, leeches: tr.leeches }) }
+    d
+}
+
+pub fn Engine.publish(mut e: Engine) {
+    let rows: Vec<globin.bus.Row> = []
+    let down: u64 = 0
+    let up: u64 = 0
+    for t in 0..e.ts.len() {
+        if e.ts[t].closing > 0 { continue }
+        let r = e.row(t)
+        down += r.down
+        up += r.up
+        rows.push(r)
+    }
+    let detail = globin.bus.Detail {}
+    if e.find(e.selected) is .Some(t) { detail = e.detail(t) }
+    let next = globin.bus.Snap {
+        rows, detail, down, up, dht_nodes: e.dht.nodes.len(), port: e.port, mapped: e.mapped.clone()
+        notice: e.notice.clone(), notice_seq: e.notice_seq
+    }
+    Shared.with_mutex(e.snap, { mut s =>
+        let rev = s.rev + 1
+        let opened = std.mem.take(mut s.opened)
+        s = next
+        s.rev = rev
+        s.opened = opened
+    })
+}
+
+// ---------------------------------------------------------------- saving
+
+pub fn Engine.resume_path(e: Engine, t: u64) -> str { std.path.join(e.cfg.state_dir, "${e.ts[t].hash.hex()}.resume") }
+
+pub fn Engine.save(mut e: Engine) needs { std.sys.Fs } {
+    for t in 0..e.ts.len() {
+        if !e.ts[t].dirty || e.ts[t].closing > 0 { continue }
+        e.ts[t].dirty = false
+        let x = e.ts[t]
+        let b = std.bytes.Bytes.new()
+        b.push_str("d3:dir")
+        globin.bencode.put_str(mut b, x.dir)
+        b.push_str("4:down")
+        globin.bencode.put_int(mut b, x.downloaded.to_i64())
+        b.push_str("4:hash20:")
+        b.push_bytes(x.hash.b)
+        if x.info is .Some(info) {
+            if !x.checking {
+                b.push_str("4:have")
+                globin.bencode.put_bytes(mut b, x.pick.have.raw.view_of())
+            }
+            b.push_str("4:info")
+            globin.bencode.put_bytes(mut b, info.raw.view_of())
+        }
+        b.push_str("4:name")
+        globin.bencode.put_str(mut b, x.name)
+        b.push_str(if x.paused { "6:pausedi1e" } else { "6:pausedi0e" })
+        b.push_str("4:prio")
+        globin.bencode.put_bytes(mut b, x.file_prio.view_of())
+        b.push_str(if x.sequential { "3:seqi1e" } else { "3:seqi0e" })
+        b.push_str("8:trackersl")
+        for tr in x.trackers { globin.bencode.put_str(mut b, tr.url) }
+        b.push_str("e2:up")
+        globin.bencode.put_int(mut b, x.uploaded.to_i64())
+        b.push_str("3:webl")
+        for w in x.web { globin.bencode.put_str(mut b, w.url) }
+        b.push_str("ee")
+        if (try std.sys.Fs.write_atomic(e.resume_path(t), b.view_of())).is_err() {
+            e.ts[t].dirty = true
+            e.say("Could not save progress in ${e.cfg.state_dir}")
+        }
+    }
+    if e.cfg.dht && e.dht.nodes.len() > 8 {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(e.dht.id.b)
+        b.push_bytes(e.dht.save().view_of())
+        let _ = try std.sys.Fs.write_atomic(std.path.join(e.cfg.state_dir, "dht.dat"), b.view_of())
+    }
+}
+
+/// Whether the files behind a saved bitfield still look right.
+priv fn files_match(dir: str, info: globin.meta.Info, have: globin.bits.Bits) -> bool needs { std.sys.Fs } {
+    for f in info.files {
+        if f.pad || f.len == 0 { continue }
+        let last = have.n
+        for p in f.offset / info.piece_len..(f.offset + f.len - 1) / info.piece_len + 1 { if have.get(p) { last = p } }
+        if last == have.n { continue }
+        let need = std.num.min(f.len, (last + 1) * info.piece_len - f.offset)
+        let .Some(st) = (try std.sys.Fs.stat(globin.disk.full_path(dir, f.path))).ok() else { return false }
+        if st.len < need { return false }
+    }
+    true
+}
+
+priv fn texts(v: globin.bencode.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.field(key) is .Some(l) { if l is .List(items) { for i in 0..items.len() { if items[i].as_text() is .Some(s) { out.push(s) } } } }
+    out
+}
+
+pub fn Engine.load(mut e: Engine) needs { std.sys.Fs } {
+    if (try std.sys.Fs.read(std.path.join(e.cfg.state_dir, "dht.dat"))).ok() is .Some(raw) {
+        let addrs: Vec<std.sys.SocketAddr> = []
+        let at: u64 = 20
+        while at + 26 <= raw.len() && addrs.len() < 60 { addrs.push(globin.wire.compact4(raw.view_of(), at + 20)); at += 26 }
+        if raw.len() >= 20 { e.dht.id = globin.meta.Hash20.from(raw.view_of()[0..20]) }
+        if e.cfg.dht { e.dht.bootstrap(addrs, e.now, mut e.udp_out) }
+    }
+    let .Some(names) = (try std.sys.Fs.list(e.cfg.state_dir)).ok() else { return }
+    for entry in names {
+        let n = entry.name.clone()
+        if !n.ends_with(".resume") { continue }
+        let .Some(raw) = (try std.sys.Fs.read(std.path.join(e.cfg.state_dir, n))).ok() else { continue }
+        let v = globin.bencode.parse(raw.view_of()) ?? continue
+        let hb = v.bytes("hash") ?? continue
+        if hb.len() != 20 { continue }
+        let hash = globin.meta.Hash20.from(hb.view_of())
+        let t = e.add(hash, v.text("name") ?? "", v.text("dir") ?? "", v.uint("paused") == Option.Some(1), texts(v, "trackers"), texts(v, "web")) ?? continue
+        e.ts[t].downloaded = v.uint("down") ?? 0
+        e.ts[t].uploaded = v.uint("up") ?? 0
+        e.ts[t].down_mark = e.ts[t].downloaded
+        e.ts[t].up_mark = e.ts[t].uploaded
+        e.ts[t].sequential = v.uint("seq") == Option.Some(1)
+        if v.bytes("prio") is .Some(p) { e.ts[t].file_prio = p }
+        let ib = v.bytes("info") ?? continue
+        let info = globin.meta.parse_info(ib.view_of()) ?? continue
+        if info.hash != hash { continue }
+        let have = v.bytes("have")
+        if have is .Some(h) {
+            let ok = false
+            if globin.bits.Bits.from_wire(info.pieces(), h.view_of()) is .Some(b) { ok = files_match(e.ts[t].dir, info, b) }
+            if !ok { have = .None }
+        }
+        e.install(t, info, have)
+    }
+}
+
+// ---------------------------------------------------------------- the loop
+
+priv fn Engine.on_ready(mut e: Engine, ev: std.sys.PollEvent) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    if ev.token.raw == LISTEN_TOKEN { e.accept_all(); return }
+    if ev.token.raw == UDP_TOKEN { e.read_udp(); return }
+    let c = e.conn_by_token(ev.token.raw) ?? return
+    if e.conns[c].stage == Stage.Dialing {
+        let ok = false
+        if e.socks[c] is .Some(fd) { ok = (try std.sys.Net.connect_finish(fd)).is_ok() }
+        if !ok || ev.error { e.hang_up(c); return }
+        e.conns[c].stage = .Handshake
+        e.conns[c].born_ns = e.now
+        e.open(c)
+        e.flush(c)
+        return
+    }
+    if ev.writable { e.serve(c); e.flush(c) }
+    if e.conns[c].dead { return }
+    if ev.readable || ev.hangup || ev.error { e.receive(c) }
+}
+
+priv fn Engine.accept_all(mut e: Engine) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    for _ in 0..64u64 {
+        let got: Option<std.os.Fd> = if e.listener is .Some(l) { (try std.sys.Net.accept_nonblocking(l)).ok() } else { .None }
+        let .Some(fd) = move got else { return }
+        if e.live_conns() >= MAX_CONNS { std.sys.Net.close_quiet(move fd); continue }
+        let _ = e.adopt(move fd, std.sys.SocketAddr.unspecified(0), .Handshake, true, 0)
+    }
+}
+
+priv fn Engine.read_udp(mut e: Engine) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    for _ in 0..400u64 {
+        buf.clear()
+        let from: Option<std.sys.SocketAddr> = .None
+        if e.udp is .Some(u) {
+            match (try std.sys.Net.recv_from(u, mut buf, 4096)) {
+                .Ok(i) => { from = .Some(i.addr) }
+                // Windows reports an earlier send's "port unreachable" here; it means nothing.
+                .Err(err) => { if err.kind is .WouldBlock { break } else { continue } }
+            }
+        }
+        if from is .Some(a) {
+            if globin.utp.id_of(buf.view_of()) is .Some(id) { e.on_utp(a, buf.view_of(), id) } else { e.on_udp(a, buf.view_of()) }
+        }
+    }
+    e.dry()
+}
+
+priv fn Engine.send_udp(mut e: Engine) needs { std.sys.Net } {
+    if e.udp_out.len() == 0 { return }
+    let out = std.mem.take(mut e.udp_out)
+    if e.udp is .Some(u) { for o in out { if o.to.is_v4() { let _ = try std.sys.Net.send_to(u, o.to, o.data.view_of()) } } }
+}
+
+pub fn run(mut e: Engine, inbox: std.sync.Channel<globin.bus.Event>) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let evs: Vec<std.sys.PollEvent> = []
+    e.now = std.sys.Clock.now()
+    e.token_ns = e.now
+    e.rate_ns = e.now
+    e.save_ns = e.now + 10 * SEC
+    e.load()
+    let tick_ns: u64 = 0
+    while !e.quit {
+        let _ = try std.sys.Poll.wait(mut e.poller, mut evs, .Some(50 * MS))
+        e.now = std.sys.Clock.now()
+        for ev in evs { e.on_ready(ev) }
+        for _ in 0..2000u64 {
+            let .Ok(m) = move inbox.try_recv() else { break }
+            e.on_event(move m)
+        }
+        if e.now >= tick_ns { tick_ns = e.now + 100 * MS; e.tick() }
+        e.send_udp()
+    }
+    for t in 0..e.ts.len() { e.farewell(t) }
+    e.save()
+}
+
+/// Closes every socket and tells the workers to stop.
+pub fn Engine.shut_down(move e: Engine) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let Engine { poller, listener, udp, socks, disks, chores, snap, shelf, .. } = move e
+    for w in 0..disks.len_linear() { let _ = disks[w].send(.Stop) }
+    for w in 0..chores.len_linear() { let _ = chores[w].send(.Stop) }
+    disks.drain_with({ move s => std.sync.Sink.release(move s) })
+    chores.drain_with({ move s => std.sync.Sink.release(move s) })
+    socks.drain_with({ move s => if move s is .Some(fd) { std.sys.Net.close_quiet(move fd) } })
+    if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if move udp is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    let _ = try std.sys.Poll.close(mut poller)
+    Shared.release_mutex(move snap)
+    Shared.release_mutex(move shelf)
+}

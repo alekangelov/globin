@@ -1,0 +1,89 @@
+/// Helper threads for work that waits on the network: HTTP trackers, web seeds and DNS.
+namespace globin.helpers
+
+priv const AGENT: str = "Globin/0.1"
+priv const MAX_REPLY: u64 = 2_097_152
+
+/// Fetches `url`, following a few redirects.
+priv fn fetch(url: str, range: str, max: u64, ms: u64) -> Result<Vec<u8>, str> needs { http.Client } {
+    let at = url.clone()
+    for _ in 0..5u64 {
+        try {
+            let req = http.ClientRequest.get(at)
+                .with_header("User-Agent", AGENT)?
+                .with_timeout(http.ClientTimeout { connect_ms: 8_000, headers_ms: ms, total_ms: ms, idle_ms: 10_000 })
+                .with_max_response_bytes(max)
+            if !range.is_empty() { req = req.with_header("Range", range)? }
+            let resp = http.Client.execute(req)?
+            if resp.status >= 300 && resp.status < 400 {
+                let to = resp.header("Location") ?? return .Err("Bad redirect")
+                at = std.url.resolve(at, to)?.text.clone()
+                continue
+            }
+            if !range.is_empty() && resp.status != 206 { return .Err("No range support") }
+            if resp.status != 200 && resp.status != 206 { return .Err("HTTP ${resp.status}") }
+            return .Ok(resp.bytes().to_vec())
+        } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return .Err("Bad request")
+            std.Malformed { .. } => return .Err("Bad redirect")
+            http.ClientError.Request { .. } => return .Err("Not responding")
+            http.ClientError.Response { .. } => return .Err("Bad reply")
+        }
+    }
+    .Err("Too many redirects")
+}
+
+priv fn resolve(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if (try std.sys.SocketAddr.parse_ip(host, port)).ok() is .Some(a) { return [a] }
+    let .Some(names) = (try std.sys.Dns.resolve(host)).ok() else { return [] }
+    std.sys.SocketAddr.from_dns(names, port) ?? []
+}
+
+priv fn web_piece(runs: Vec<globin.bus.WebRun>) -> Option<Vec<u8>> needs { http.Client } {
+    let out: Vec<u8> = []
+    for r in runs {
+        if r.url.is_empty() { for _ in 0..r.len { out.push(0) }; continue }
+        match fetch(r.url, "bytes=${r.at}-${r.at + r.len - 1}", r.len + 1024, 60_000) {
+            .Ok(d) => { if d.len() != r.len { return .None }; out.append_move(move d) }
+            .Err(_) => return .None
+        }
+    }
+    .Some(out)
+}
+
+priv fn work(jobs: std.sync.Channel<globin.bus.Chore>, to: globin.bus.Handle) needs { http.Client, std.sys.Dns, std.sys.Net, std.sys.Clock } {
+    loop {
+        let .Ok(job) = move (try jobs.recv()) else { break }
+        match move job {
+            .Stop => break
+            .Announce { tid, url, request } => {
+                let reply = match fetch(request, "", MAX_REPLY, 20_000) {
+                    .Ok(body) => globin.tracker.parse_http(body.view_of())
+                    .Err(why) => globin.tracker.Reply.failed(why)
+                }
+                if tid != 0 { to.post(.Tracker { tid, url, reply }) }
+            }
+            .Resolve { host, port, why } => {
+                let addrs = resolve(host, port)
+                to.post(.Resolved { host, port, addrs, why })
+            }
+            .WebPiece { tid, url, piece, runs } => {
+                let got = web_piece(runs)
+                let ok = got is .Some(_)
+                to.post(.WebPiece { tid, url, piece, data: got ?? [], ok })
+            }
+            .MapPort { port } => { let how = globin.upnp.map(port); to.post(.PortMapped { ok: !how.is_empty(), how }) }
+        }
+    }
+}
+
+/// Runs one helper until `Chore.Stop`. Addresses inside the local network are refused unless
+/// `local`, so a hostile torrent cannot make us call devices at home.
+pub fn worker(move jobs: std.sync.Channel<globin.bus.Chore>, move to: globin.bus.Handle, local: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: local }) } {
+        work(jobs, to)
+    }
+    std.sync.Channel.release(move jobs)
+    to.release()
+}

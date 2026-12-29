@@ -1,0 +1,188 @@
+/// The few Win32 calls the standard library does not offer.
+namespace globin.win
+
+priv const GENERIC_WRITE: u32 = 0x4000_0000
+priv const SHARE_ALL: u32 = 7
+priv const OPEN_EXISTING: u32 = 3
+priv const FSCTL_SET_SPARSE: u32 = 0x000900C4
+
+@target(os: "windows")
+pub shareable extern service Kernel {
+    fn CreateFileW(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn DeviceIoControl(h: u64, code: u32, input: u64, in_len: u32, output: u64, out_len: u32, mut got: u32, overlapped: u64) -> i32 = "DeviceIoControl"
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle"
+}
+
+@target(os: "windows")
+pub shareable extern service Desk {
+    fn ShellExecuteW(window: u64, @ptr verb: [u16], @ptr file: [u16], @ptr args: [u16], dir: u64, show: i32) -> u64 = "ShellExecuteW"
+    fn OpenClipboard(window: u64) -> i32 = "OpenClipboard"
+    fn EmptyClipboard() -> i32 = "EmptyClipboard"
+    fn SetClipboardData(format: u32, mem: u64) -> u64 = "SetClipboardData"
+    fn CloseClipboard() -> i32 = "CloseClipboard"
+    fn GlobalAlloc(flags: u32, len: u64) -> u64 = "GlobalAlloc"
+    fn GlobalLock(mem: u64) -> u64 = "GlobalLock"
+    fn GlobalUnlock(mem: u64) -> i32 = "GlobalUnlock"
+    fn GlobalFree(mem: u64) -> u64 = "GlobalFree"
+    fn RtlMoveMemory(to: u64, @ptr from: [u16], len: u64) = "RtlMoveMemory"
+    fn CopyBytesIn(to: u64, @ptr from: [u8], len: u64) = "RtlMoveMemory"
+    fn CopyBytesOut(@ptr mut to: [u8], from: u64, len: u64) = "RtlMoveMemory"
+    fn GetOpenFileNameW(info: u64) -> i32 = "GetOpenFileNameW"
+    fn SHBrowseForFolderW(info: u64) -> u64 = "SHBrowseForFolderW"
+    fn SHGetPathFromIDListW(list: u64, path: u64) -> i32 = "SHGetPathFromIDListW"
+    fn CoTaskMemFree(mem: u64) = "CoTaskMemFree"
+    fn FindWindowExW(parent: u64, after: u64, class: u64, @ptr title: [u16]) -> u64 = "FindWindowExW"
+    fn GetWindowThreadProcessId(window: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    fn GetCurrentProcessId() -> u32 = "GetCurrentProcessId"
+    fn IsIconic(window: u64) -> i32 = "IsIconic"
+    fn ShowWindow(window: u64, how: i32) -> i32 = "ShowWindow"
+    fn SetForegroundWindow(window: u64) -> i32 = "SetForegroundWindow"
+    fn AllowSetForegroundWindow(pid: u32) -> i32 = "AllowSetForegroundWindow"
+}
+
+priv fn wide(s: str) -> Vec<u16> {
+    let w = std.utf16.utf8_to_utf16(s)
+    w.push(0)
+    w
+}
+
+/// Opens `file` as a double click would, or runs it with `args`.
+pub fn open_with(file: str, args: str) -> bool needs { Desk } {
+    let verb = wide("open")
+    let f = wide(file)
+    let a = wide(args)
+    // Windows answers more than 32 on success.
+    Desk.ShellExecuteW(0, verb.view_of(), f.view_of(), a.view_of(), 0, 1) > 32
+}
+
+pub fn copy_text(s: str) -> bool needs { Desk } {
+    let w = wide(s)
+    if Desk.OpenClipboard(0) == 0 { return false }
+    let _ = Desk.EmptyClipboard()
+    let ok = false
+    let mem = Desk.GlobalAlloc(2, w.len() * 2)
+    if mem != 0 {
+        let p = Desk.GlobalLock(mem)
+        if p != 0 {
+            Desk.RtlMoveMemory(p, w.view_of(), w.len() * 2)
+            let _ = Desk.GlobalUnlock(mem)
+            // 13 is Unicode text. On success Windows owns the memory.
+            ok = Desk.SetClipboardData(13, mem) != 0
+        }
+        if !ok { let _ = Desk.GlobalFree(mem) }
+    }
+    let _ = Desk.CloseClipboard()
+    ok
+}
+
+/// Marks an existing file sparse. Without this, NTFS writes zeros up to any offset we jump to,
+/// so fetching the end of a 50 GB video (which players ask for first) would stall for minutes.
+/// File systems without sparse support refuse, which is harmless.
+pub fn mark_sparse(path: str) needs { Kernel } {
+    if !(std.os.target() is .Windows) { return }
+    let wide = std.utf16.utf8_to_utf16(path)
+    wide.push(0)
+    let h = Kernel.CreateFileW(wide.view_of(), GENERIC_WRITE, SHARE_ALL, 0, OPEN_EXISTING, 0, 0)
+    if h == std.u64.MAX || h == 0 { return }
+    let got: u32 = 0
+    let _ = Kernel.DeviceIoControl(h, FSCTL_SET_SPARSE, 0, 0, 0, 0, mut got, 0)
+    let _ = Kernel.CloseHandle(h)
+}
+
+priv const PATH_BYTES: u64 = 8192
+
+priv fn put64(mut b: std.bytes.Bytes, at: u64, n: u64) { for i in 0..8u64 { b.set(at + i, ((n >> (i * 8)) & 255).to_u8()) } }
+
+priv fn put_wide(mut b: std.bytes.Bytes, at: u64, s: str) {
+    let w = std.utf16.utf8_to_utf16(s)
+    for i in 0..w.len() {
+        b.set(at + i * 2, (w[i] & 255).to_u8())
+        b.set(at + i * 2 + 1, (w[i] >> 8).to_u8())
+    }
+}
+
+/// The zero-terminated UTF-16 text at `mem`.
+priv fn read_path(mem: u64) -> str needs { Desk } {
+    let b = std.bytes.Bytes.zeroed(PATH_BYTES)
+    Desk.CopyBytesOut(mut b.slice_mut(0, PATH_BYTES), mem, PATH_BYTES)
+    let out: Vec<u16> = []
+    for i in 0..PATH_BYTES / 2 {
+        let u = b.byte(i * 2).to_u16() | (b.byte(i * 2 + 1).to_u16() << 8)
+        if u == 0 { break }
+        out.push(u)
+    }
+    std.utf16.utf16_to_utf8_lossy(out.view_of())
+}
+
+/// Asks for one file with extension `ext`. `None` when cancelled.
+pub fn pick_file(title: str, ext: str) -> Option<str> needs { Desk } {
+    // One block: OPENFILENAMEW (152 bytes), filter text at 256, title at 512, path at 1024.
+    let len = 1024 + PATH_BYTES
+    let mem = Desk.GlobalAlloc(0x40, len)
+    if mem == 0 { return .None }
+    let b = std.bytes.Bytes.zeroed(len)
+    put64(mut b, 0, 152)
+    put64(mut b, 24, mem + 256)
+    put64(mut b, 48, mem + 1024)
+    put64(mut b, 56, PATH_BYTES / 2)
+    put64(mut b, 88, mem + 512)
+    // Explorer style, the file must exist, and keep our working folder.
+    put64(mut b, 96, 0x81808)
+    // The filter is a pair of zero-terminated strings.
+    put_wide(mut b, 256, "*.$ext")
+    put_wide(mut b, 256 + (ext.len() + 3) * 2, "*.$ext")
+    put_wide(mut b, 512, title)
+    Desk.CopyBytesIn(mem, b.view_of(), len)
+    let ok = Desk.GetOpenFileNameW(mem) != 0
+    let path = if ok { read_path(mem + 1024) } else { "" }
+    let _ = Desk.GlobalFree(mem)
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+/// Asks for a folder. `None` when cancelled.
+pub fn pick_folder(title: str) -> Option<str> needs { Desk } {
+    // One block: BROWSEINFOW (64 bytes), title at 512, path at 1024.
+    let len = 1024 + PATH_BYTES
+    let mem = Desk.GlobalAlloc(0x40, len)
+    if mem == 0 { return .None }
+    let b = std.bytes.Bytes.zeroed(len)
+    put64(mut b, 16, mem + 1024)
+    put64(mut b, 24, mem + 512)
+    // Real folders only, in the resizable dialog.
+    put64(mut b, 32, 0x41)
+    put_wide(mut b, 512, title)
+    Desk.CopyBytesIn(mem, b.view_of(), len)
+    let list = Desk.SHBrowseForFolderW(mem)
+    let path = ""
+    if list != 0 {
+        if Desk.SHGetPathFromIDListW(list, mem + 1024) != 0 { path = read_path(mem + 1024) }
+        Desk.CoTaskMemFree(list)
+    }
+    let _ = Desk.GlobalFree(mem)
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+/// Shows a file or folder selected in Explorer.
+pub fn reveal(path: str) -> bool needs { Desk } { open_with("explorer.exe", "/select,\"${path.replace("/", "\\")}\"") }
+
+/// Brings our own window to the front.
+pub fn raise(title: str) needs { Desk } {
+    let t = wide(title)
+    let me = Desk.GetCurrentProcessId()
+    let h = Desk.FindWindowExW(0, 0, 0, t.view_of())
+    while h != 0 {
+        let pid: u32 = 0
+        let _ = Desk.GetWindowThreadProcessId(h, mut pid)
+        if pid == me {
+            // 9 restores a minimised window.
+            if Desk.IsIconic(h) != 0 { let _ = Desk.ShowWindow(h, 9) }
+            let _ = Desk.SetForegroundWindow(h)
+            return
+        }
+        h = Desk.FindWindowExW(0, h, 0, t.view_of())
+    }
+}
+
+/// Lets the copy we are about to call come to the front; Windows allows that only to the program
+/// the user has just started.
+pub fn yield_front() needs { Desk } { let _ = Desk.AllowSetForegroundWindow(0xFFFF_FFFF) }

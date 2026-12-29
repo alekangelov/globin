@@ -1,0 +1,201 @@
+/// Bencode (BEP 3): a strict, depth-limited reader and a canonical writer.
+namespace globin.bencode
+
+priv const MAX_DEPTH: u64 = 32
+priv const MAX_ITEMS: u64 = 4_000_000
+
+@derive(Eq, Show, Copy)
+pub enum Error { Truncated, BadToken, BadInt, TooDeep, Trailing, TooMany }
+
+pub struct Entry {
+    pub key: Vec<u8>
+    pub value: Value
+}
+
+pub enum Value {
+    Int(i64)
+    Str(Vec<u8>)
+    List(Vec<Value>)
+    Dict(Vec<Entry>)
+}
+
+/// Where a value sits in the source bytes. The info-hash covers the exact original span.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+priv fn read_len(d: [u8], mut at: u64) -> u64 fails { Error } {
+    let start = at
+    let n: u64 = 0
+    while at < d.len() && d[at] != ':' {
+        let c = d[at]
+        if c < '0' || c > '9' || at - start > 10 { fail .BadToken }
+        n = n * 10 + (c - '0').to_u64()
+        at += 1
+    }
+    if at >= d.len() { fail .Truncated }
+    if at == start { fail .BadToken }
+    at += 1
+    if n > d.len() - at { fail .Truncated }
+    n
+}
+
+priv fn read_int(d: [u8], mut at: u64) -> i64 fails { Error } {
+    at += 1
+    let neg = false
+    if at < d.len() && d[at] == '-' { neg = true; at += 1 }
+    let start = at
+    let n: i64 = 0
+    while at < d.len() && d[at] != 'e' {
+        let c = d[at]
+        if c < '0' || c > '9' || at - start >= 18 { fail .BadInt }
+        n = n * 10 + (c - '0').to_i64()
+        at += 1
+    }
+    if at >= d.len() { fail .Truncated }
+    if at == start { fail .BadInt }
+    at += 1
+    if neg { 0 - n } else { n }
+}
+
+priv fn read_value(d: [u8], mut at: u64, depth: u64, mut items: u64) -> Value fails { Error } {
+    if depth > MAX_DEPTH { fail .TooDeep }
+    items += 1
+    if items > MAX_ITEMS { fail .TooMany }
+    if at >= d.len() { fail .Truncated }
+    let c = d[at]
+    if c == 'i' { return .Int(read_int(d, mut at)?) }
+    if c == 'l' {
+        at += 1
+        let out: Vec<Value> = []
+        loop {
+            if at >= d.len() { fail .Truncated }
+            if d[at] == 'e' { at += 1; break }
+            out.push(read_value(d, mut at, depth + 1, mut items)?)
+        }
+        return .List(move out)
+    }
+    if c == 'd' {
+        at += 1
+        let out: Vec<Entry> = []
+        loop {
+            if at >= d.len() { fail .Truncated }
+            if d[at] == 'e' { at += 1; break }
+            let n = read_len(d, mut at)?
+            let key = d[at..at + n].to_vec()
+            at += n
+            let value = read_value(d, mut at, depth + 1, mut items)?
+            out.push(Entry { key: move key, value: move value })
+        }
+        return .Dict(move out)
+    }
+    let n = read_len(d, mut at)?
+    let s = d[at..at + n].to_vec()
+    at += n
+    .Str(move s)
+}
+
+/// Reads one value that must fill `d` exactly.
+pub fn parse(d: [u8]) -> Value fails { Error } {
+    let at: u64 = 0
+    let v = parse_prefix(d, mut at)?
+    if at != d.len() { fail .Trailing }
+    v
+}
+
+/// Reads one value at `at` and moves `at` past it (`ut_metadata` appends raw bytes after a dict).
+pub fn parse_prefix(d: [u8], mut at: u64) -> Value fails { Error } {
+    let items: u64 = 0
+    read_value(d, mut at, 0, mut items)?
+}
+
+priv fn skip(d: [u8], mut at: u64, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH { fail .TooDeep }
+    if at >= d.len() { fail .Truncated }
+    let c = d[at]
+    if c == 'i' { let _ = read_int(d, mut at)?; return }
+    if c == 'l' || c == 'd' {
+        at += 1
+        loop {
+            if at >= d.len() { fail .Truncated }
+            if d[at] == 'e' { at += 1; break }
+            skip(d, mut at, depth + 1)?
+        }
+        return
+    }
+    let n = read_len(d, mut at)?
+    at += n
+}
+
+priv fn find_span(d: [u8], key: str) -> Option<Span> fails { Error } {
+    if d.len() == 0 || d[0] != 'd' { fail .BadToken }
+    let k = std.bytes.of_str(key)
+    let at: u64 = 1
+    while at < d.len() && d[at] != 'e' {
+        let n = read_len(d, mut at)?
+        let hit = d[at..at + n].eq(k.view_of())
+        at += n
+        let from = at
+        skip(d, mut at, 1)?
+        if hit { return .Some(Span { from, to: at }) }
+    }
+    .None
+}
+
+/// The exact bytes of top-level dictionary key `key`.
+pub fn span_of(d: [u8], key: str) -> Option<Span> { find_span(d, key) ?? .None }
+
+pub fn Value.field(v: Value, key: str) -> Option<view Value> from { v } {
+    if v is .Dict(es) {
+        let k = std.bytes.of_str(key)
+        for i in 0..es.len() {
+            if es[i].key == k { return .Some(es[i].value) }
+        }
+    }
+    .None
+}
+
+pub fn Value.int(v: Value, key: str) -> Option<i64> {
+    if v.field(key) is .Some(x) { if x is .Int(n) { return .Some(n) } }
+    .None
+}
+
+/// A non-negative integer field.
+pub fn Value.uint(v: Value, key: str) -> Option<u64> {
+    if v.int(key) is .Some(n) { if n >= 0 { return .Some(n.to_u64()) } }
+    .None
+}
+
+pub fn Value.bytes(v: Value, key: str) -> Option<Vec<u8>> {
+    if v.field(key) is .Some(x) { if x is .Str(s) { return .Some(s.clone()) } }
+    .None
+}
+
+pub fn Value.text(v: Value, key: str) -> Option<str> {
+    if v.field(key) is .Some(x) { return x.as_text() }
+    .None
+}
+
+/// The string as text, replacing bytes that are not UTF-8.
+pub fn Value.as_text(v: Value) -> Option<str> {
+    if v is .Str(s) { return .Some(std.bytes.Bytes.from_vec(s.clone()).into_str_lossy()) }
+    .None
+}
+
+/// Appends a byte string.
+pub fn put_bytes(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_u64(s.len())
+    out.push_byte(':')
+    out.push_bytes(s)
+}
+
+pub fn put_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u64(s.len())
+    out.push_byte(':')
+    out.push_str(s)
+}
+
+pub fn put_int(mut out: std.bytes.Bytes, n: i64) {
+    out.push_byte('i')
+    out.push_i64(n)
+    out.push_byte('e')
+}

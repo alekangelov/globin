@@ -1,0 +1,194 @@
+namespace globin.core_tests
+
+priv fn bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+priv fn hashes(n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.resize(n * 20, 7)
+    b
+}
+
+priv fn info(files: str, piece_len: u64, pieces: u64) -> std.bytes.Bytes {
+    let b = bytes("d5:filesl${files}e4:name4:show12:piece lengthi${piece_len}e6:pieces")
+    globin.bencode.put_bytes(mut b, hashes(pieces).view_of())
+    b.push_str("e")
+    b
+}
+
+test "bencode reads nested values" {
+    let b = bytes("d1:ai-42e1:bl1:x2:yzd0:i0eeee")
+    let v = globin.bencode.parse(b.view_of())?
+    assert v.int("a") == Option.Some(-42)
+    assert v.uint("a") == Option.None
+    assert v.field("b") is .Some(_)
+    assert v.text("missing") == Option.None
+}
+
+test "bencode refuses malformed input" {
+    for s in ["", "i", "i12", "ie", "5:abc", "l", "d1:a", "x", "99999999999:a", "i1ei2e", "d1:ai1e", "-1:a"] {
+        let b = bytes(s)
+        assert (try globin.bencode.parse(b.view_of())).is_err()
+    }
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..5000u64 { deep.push_byte('l') }
+    assert (try globin.bencode.parse(deep.view_of())).is_err()
+}
+
+test "info hash covers the original bytes" {
+    let raw = info("d6:lengthi10e4:pathl1:aeed6:lengthi22e4:pathl3:sub1:bee", 16, 2)
+    let file = bytes("d8:announce3:udp4:info")
+    file.push_bytes(raw.view_of())
+    file.push_str("8:url-list4:http1:zi1ee")
+    let t = globin.meta.parse_torrent(file.view_of())?
+    assert t.info.hash == globin.meta.sha1(raw.view_of())
+    assert t.info.files.len() == 2
+    assert t.info.files[1].path == "show/sub/b"
+    assert t.info.files[1].offset == 10
+    assert t.info.total == 32
+    assert t.trackers.len() == 1
+    assert t.web_seeds.len() == 1
+}
+
+test "file paths cannot leave the download folder" {
+    let raw = info("d6:lengthi10e4:pathl2:..2:..7:C:\\evileed6:lengthi6e4:pathl3:NUL9:a/../../bee", 16, 1)
+    let t = globin.meta.parse_info(raw.view_of())?
+    assert t.files[0].path == "show/_/_/C__evil"
+    assert t.files[1].path == "show/_NUL/a_.._.._b"
+    assert globin.meta.clean_component("trailing. . ") == "trailing"
+    assert globin.meta.clean_component("con.txt") == "_con.txt"
+}
+
+test "colliding names stay distinct" {
+    let raw = info("d6:lengthi8e4:pathl1:Aeed6:lengthi8e4:pathl1:aee", 16, 1)
+    let t = globin.meta.parse_info(raw.view_of())?
+    assert t.files[0].path != t.files[1].path
+}
+
+test "piece count must match the size" {
+    let raw = info("d6:lengthi10e4:pathl1:aee", 16, 3)
+    assert (try globin.meta.parse_info(raw.view_of())).is_err()
+}
+
+test "magnets in hex and base32 agree" {
+    let m = globin.meta.parse_magnet("magnet:?xt=urn:btih:C12FE1C06BBA254A9DC9F519B335AA7C1367A88A&dn=Big+Buck%20Bunny&tr=udp%3A%2F%2Ft.example%3A80&tr=udp%3A%2F%2Ft.example%3A80")?
+    assert m.name == "Big Buck Bunny"
+    assert m.trackers.len() == 1
+    let h = globin.meta.parse_magnet("YEX6DQDLXISUVHOJ6UM3GNNKPQJWPKEK")?
+    assert h.hash == m.hash
+    assert (try globin.meta.parse_magnet("magnet:?dn=x")).is_err()
+    assert (try globin.meta.parse_magnet("hello")).is_err()
+    let again = globin.meta.parse_magnet(globin.meta.magnet_link(m.hash, m.name, m.trackers))?
+    assert again.hash == m.hash && again.name == m.name && again.trackers == m.trackers
+}
+
+test "bits use wire order and refuse spare bits" {
+    let b = globin.bits.Bits.new(10)
+    b.set(0, true)
+    b.set(9, true)
+    assert b.raw.byte(0) == 128 && b.raw.byte(1) == 64 && b.count == 2
+    let r = globin.bits.Bits.from_wire(10, b.raw.view_of())
+    assert r is .Some(_)
+    let bad: [u8; 2] = [0, 1]
+    assert globin.bits.Bits.from_wire(10, bad) is .None
+    assert globin.bits.Bits.from_wire(17, bad) is .None
+}
+
+priv const B: u64 = 16384
+
+test "picker finishes a torrent with one peer" {
+    let total = B * 9 + 100
+    let p = globin.picker.Picker.new(3, B * 4, total, 5)
+    let all = globin.bits.Bits.full(3)
+    p.add_peer(all)
+    let data = std.bytes.Bytes.zeroed(B)
+    let turns: u64 = 0
+    while p.left > 0 {
+        turns += 1
+        assert turns < 50
+        let out: Vec<globin.picker.Pick> = []
+        p.pick(all, 3, 100, turns, globin.owed.Owed.new(), mut out)
+        assert out.len() > 0
+        for k in out {
+            let i = k.piece.to_u64()
+            let b = k.block.to_u64()
+            let n = globin.picker.block_len(p.piece_size(i), b)
+            if p.store(i, b * B, data.view_of()[0..n]) == globin.picker.Got.Complete {
+                let buf = p.take_piece(i)
+                assert buf.len() == p.piece_size(i)
+                p.recycle(move buf)
+                p.verified(i, true)
+            }
+        }
+    }
+    assert p.have.is_full() && p.active.len() == 0
+}
+
+test "picker serves a player window first, in order" {
+    let p = globin.picker.Picker.new(100, B * 2, B * 200, 9)
+    let all = globin.bits.Bits.full(100)
+    p.windows.push(globin.picker.Window { id: 1, from: 40, to: 44 })
+    let out: Vec<globin.picker.Pick> = []
+    p.pick(all, 5, 100, 0, globin.owed.Owed.new(), mut out)
+    assert out[0] == globin.picker.Pick { piece: 40, block: 0 }
+    assert out[1] == globin.picker.Pick { piece: 40, block: 1 }
+    assert out[4] == globin.picker.Pick { piece: 42, block: 0 }
+}
+
+test "a stalled block for a player is asked of a second peer" {
+    let p = globin.picker.Picker.new(4, B, B * 4, 9)
+    let all = globin.bits.Bits.full(4)
+    p.windows.push(globin.picker.Window { id: 1, from: 0, to: 1 })
+    let a: Vec<globin.picker.Pick> = []
+    p.pick(all, 1, 100, 0, globin.owed.Owed.new(), mut a)
+    let soon: Vec<globin.picker.Pick> = []
+    p.pick(all, 1, 100, 1000, globin.owed.Owed.new(), mut soon)
+    assert soon[0].piece != 0
+    let late: Vec<globin.picker.Pick> = []
+    p.pick(all, 1, 100, 3_000_000_000, globin.owed.Owed.new(), mut late)
+    assert late[0].piece == 0
+}
+
+test "picker prefers rare pieces and skips unwanted ones" {
+    let p = globin.picker.Picker.new(5, B, B * 5, 3)
+    let all = globin.bits.Bits.full(5)
+    p.add_peer(all)
+    let most = globin.bits.Bits.full(5)
+    most.set(3, false)
+    p.add_peer(most)
+    p.prio[0] = 0
+    p.recount()
+    assert p.left == 4
+    let out: Vec<globin.picker.Pick> = []
+    p.pick(all, 9, 100, 0, globin.owed.Owed.new(), mut out)
+    assert out[0].piece == 3
+    assert out.len() == 4
+    assert !out.any({ k => k.piece == 0 })
+}
+
+test "released blocks are requested again, bad pieces restart" {
+    let p = globin.picker.Picker.new(1, B, B, 3)
+    let all = globin.bits.Bits.full(1)
+    let a: Vec<globin.picker.Pick> = []
+    p.pick(all, 4, 100, 0, globin.owed.Owed.new(), mut a)
+    assert a.len() == 1
+    p.release(a[0])
+    let b: Vec<globin.picker.Pick> = []
+    p.pick(all, 4, 100, 0, globin.owed.Owed.new(), mut b)
+    assert b.len() == 1
+    let data = std.bytes.Bytes.zeroed(B)
+    assert p.store(0, 0, data.view_of()) == globin.picker.Got.Complete
+    p.recycle(p.take_piece(0))
+    p.verified(0, false)
+    assert p.left == 1
+    let c: Vec<globin.picker.Pick> = []
+    p.pick(all, 4, 100, 0, globin.owed.Owed.new(), mut c)
+    assert c.len() == 1
+    // Late, misaligned and wrong-size blocks change nothing.
+    assert p.store(0, 5, data.view_of()) == globin.picker.Got.Unwanted
+    assert p.store(9, 0, data.view_of()) == globin.picker.Got.Unwanted
+    assert p.store(0, 0, data.view_of()[0..10]) == globin.picker.Got.Unwanted
+}

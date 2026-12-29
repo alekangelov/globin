@@ -1,0 +1,137 @@
+/// Makes the system open magnet links and .torrent files with Globin, for this user only.
+namespace globin.assoc
+
+priv const HKCU: u64 = 0xFFFF_FFFF_8000_0001
+priv const TEXT: u32 = 1
+/// Accept text only.
+priv const TEXT_ONLY: u32 = 2
+
+@target(os: "windows")
+pub shareable extern service Keys {
+    fn RegSetKeyValueW(key: u64, @ptr sub: [u16], @ptr name: [u16], kind: u32, @ptr data: [u16], len: u32) -> i32 = "RegSetKeyValueW"
+    fn RegDeleteKeyValueW(key: u64, @ptr sub: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW"
+    fn RegDeleteTreeW(key: u64, @ptr sub: [u16]) -> i32 = "RegDeleteTreeW"
+    fn RegReadText(key: u64, @ptr sub: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut data: [u16], mut size: u32) -> i32 = "RegGetValueW"
+    fn GetModuleFileNameW(module: u64, @ptr mut path: [u16], len: u32) -> u32 = "GetModuleFileNameW"
+    fn GetFullPathNameW(@ptr path: [u16], len: u32, @ptr mut out: [u16], part: u64) -> u32 = "GetFullPathNameW"
+    fn SHChangeNotify(event: i32, flags: u32, a: u64, b: u64) = "SHChangeNotify"
+}
+
+/// What to register, so that tests can use names nobody else has.
+pub struct Names { pub app: str = "Globin", pub scheme: str = "magnet", pub ext: str = ".torrent" }
+
+pub enum Outcome { Done, Choose, Failed }
+
+priv fn wide(s: str) -> Vec<u16> {
+    let w = std.utf16.utf8_to_utf16(s)
+    w.push(0)
+    w
+}
+
+priv fn text_of(b: Vec<u16>, n: u64) -> str { std.utf16.utf16_to_utf8_lossy(b.view_of()[0..std.num.min(n, b.len())]) }
+
+priv fn put(sub: str, name: str, value: str) -> bool needs { Keys } {
+    let (a, b, c) = (wide(sub), wide(name), wide(value))
+    Keys.RegSetKeyValueW(HKCU, a.view_of(), b.view_of(), TEXT, c.view_of(), (c.len() * 2).to_u32()) == 0
+}
+
+priv fn get(sub: str, name: str) -> Option<str> needs { Keys } {
+    let (a, b) = (wide(sub), wide(name))
+    let out = Vec.filled<u16>(2048, 0)
+    let size: u32 = 4096
+    if Keys.RegReadText(HKCU, a.view_of(), b.view_of(), TEXT_ONLY, 0, mut out, mut size) != 0 { return .None }
+    .Some(text_of(out, std.u64.saturating_sub(size.to_u64() / 2, 1)))
+}
+
+priv fn cut(sub: str) needs { Keys } { let a = wide(sub); let _ = Keys.RegDeleteTreeW(HKCU, a.view_of()) }
+
+priv fn drop_value(sub: str, name: str) needs { Keys } {
+    let (a, b) = (wide(sub), wide(name))
+    let _ = Keys.RegDeleteKeyValueW(HKCU, a.view_of(), b.view_of())
+}
+
+priv fn own_path() -> str needs { Keys } {
+    let out = Vec.filled<u16>(4096, 0)
+    let n = Keys.GetModuleFileNameW(0, mut out, 4096)
+    text_of(out, n.to_u64())
+}
+
+/// `path` as seen from any folder.
+pub fn absolute(path: str) -> str needs { Keys, std.sys.Process } {
+    if std.os.target() is .Windows {
+        let a = wide(path)
+        let out = Vec.filled<u16>(4096, 0)
+        let n = Keys.GetFullPathNameW(a.view_of(), 4096, mut out, 0)
+        return if n == 0 || n >= 4096 { path.clone() } else { text_of(out, n.to_u64()) }
+    }
+    if path.starts_with("/") { path.clone() } else { globin.desk.ask(["readlink", "-f", path.clone()]) ?? path.clone() }
+}
+
+priv const CLASSES: str = "Software\\Classes"
+
+/// The program Windows would start for the scheme or extension, by the user's own choice.
+priv fn chosen(kind: str, name: str) -> Option<str> needs { Keys } {
+    if kind == "url" { get("Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\$name\\UserChoice", "ProgId") }
+    else { get("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\$name\\UserChoice", "ProgId") }
+}
+
+priv fn windows_on(n: Names) -> Outcome needs { Keys } {
+    let exe = own_path()
+    let run = "\"$exe\" \"%1\""
+    let link = "${n.app}.Link"
+    let file = "${n.app}.Torrent"
+    let ok = true
+    for x in [(link.clone(), "BitTorrent link"), (file.clone(), "BitTorrent file")] {
+        ok = put("$CLASSES\\${x.0}", "", x.1) && put("$CLASSES\\${x.0}\\DefaultIcon", "", "\"$exe\",0") && put("$CLASSES\\${x.0}\\shell\\open\\command", "", run) && ok
+    }
+    ok = put("$CLASSES\\$link", "URL Protocol", "") && ok
+    let caps = "Software\\${n.app}\\Capabilities"
+    ok = put(caps, "ApplicationName", n.app) && put(caps, "ApplicationDescription", "Downloads and streams torrents") && ok
+    ok = put("$caps\\URLAssociations", n.scheme, link) && put("$caps\\FileAssociations", n.ext, file) && ok
+    ok = put("Software\\RegisteredApplications", n.app, caps) && ok
+    ok = put("$CLASSES\\${n.ext}\\OpenWithProgids", file, "") && ok
+    // Another program's registration stays as it is; the user picks between them in Settings.
+    let free = true
+    let old = get("$CLASSES\\${n.scheme}\\shell\\open\\command", "") ?? ""
+    if old.is_empty() || old == run {
+        ok = put("$CLASSES\\${n.scheme}", "", "URL:${n.scheme}") && put("$CLASSES\\${n.scheme}", "URL Protocol", "") && put("$CLASSES\\${n.scheme}\\shell\\open\\command", "", run) && ok
+    } else { free = false }
+    let was = get("$CLASSES\\${n.ext}", "") ?? ""
+    if was.is_empty() || was == file { ok = put("$CLASSES\\${n.ext}", "", file) && ok } else { free = false }
+    if (chosen("url", n.scheme) ?? link) != link || (chosen("file", n.ext) ?? file) != file { free = false }
+    Keys.SHChangeNotify(0x0800_0000, 0, 0, 0)
+    if !ok { .Failed } else if free { .Done } else { .Choose }
+}
+
+priv fn windows_off(n: Names) needs { Keys } {
+    let run = "\"${own_path()}\" \"%1\""
+    let file = "${n.app}.Torrent"
+    if get("$CLASSES\\${n.scheme}\\shell\\open\\command", "") == Option.Some(run) { cut("$CLASSES\\${n.scheme}") }
+    if get("$CLASSES\\${n.ext}", "") == Option.Some(file.clone()) { drop_value("$CLASSES\\${n.ext}", "") }
+    drop_value("$CLASSES\\${n.ext}\\OpenWithProgids", file)
+    cut("$CLASSES\\${n.app}.Link")
+    cut("$CLASSES\\$file")
+    drop_value("Software\\RegisteredApplications", n.app)
+    cut("Software\\${n.app}")
+    Keys.SHChangeNotify(0x0800_0000, 0, 0, 0)
+}
+
+/// The desktop file: written for this user, started through the script next to the program.
+priv const LINUX_ON: str = "me=$$(readlink -f /proc/$$PPID/exe); d=$$(dirname \"$$me\"); run=\"\\\"$$me\\\"\"; [ -f \"$$d/globin.sh\" ] && run=\"sh \\\"$$d/globin.sh\\\"\"; a=$${XDG_DATA_HOME:-$$HOME/.local/share}/applications; mkdir -p \"$$a\"; icon=application-x-bittorrent; [ -f \"$$d/globin.png\" ] && icon=$$d/globin.png; printf '[Desktop Entry]\\nType=Application\\nName=Globin\\nComment=Download and stream torrents\\nExec=%s %%u\\nIcon=%s\\nTerminal=false\\nCategories=Network;FileTransfer;P2P;\\nMimeType=x-scheme-handler/magnet;application/x-bittorrent;\\n' \"$$run\" \"$$icon\" > \"$$a/globin.desktop\" && xdg-mime default globin.desktop x-scheme-handler/magnet application/x-bittorrent"
+
+/// Turns it on or off.
+pub fn set(n: Names, on: bool) -> Outcome needs { Keys, std.sys.Process } {
+    if std.os.target() is .Windows {
+        if on { return windows_on(n) }
+        windows_off(n)
+        return .Done
+    }
+    let script = if on { LINUX_ON } else { "rm -f \"$${XDG_DATA_HOME:-$$HOME/.local/share}/applications/globin.desktop\"; m=\"$${XDG_CONFIG_HOME:-$$HOME/.config}/mimeapps.list\"; [ ! -f \"$$m\" ] || sed -i '/=globin[.]desktop;*$$/d' \"$$m\"" }
+    if globin.desk.ask(["sh", "-c", script]) is .Some(_) { .Done } else { .Failed }
+}
+
+/// Whether Globin is registered now.
+pub fn is_on(n: Names) -> bool needs { Keys, std.sys.Process } {
+    if std.os.target() is .Windows { return get("$CLASSES\\${n.app}.Link\\shell\\open\\command", "") == Option.Some("\"${own_path()}\" \"%1\"") }
+    globin.desk.ask(["sh", "-c", "test -f \"$${XDG_DATA_HOME:-$$HOME/.local/share}/applications/globin.desktop\""]) is .Some(_)
+}

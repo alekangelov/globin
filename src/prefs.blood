@@ -1,0 +1,85 @@
+/// What the person chose in Settings, kept in one small file.
+namespace globin.prefs
+
+@derive(Copy, Eq, Show)
+pub enum Theme { System, Light, Dark }
+
+pub struct Prefs {
+    /// Where new downloads go.
+    pub dir: str
+    pub theme: Theme = .System
+    /// KiB per second; 0 means no limit.
+    pub down: u64 = 0
+    pub up: u64 = 0
+    /// Stop sharing at this upload ratio, in tenths; 0 means keep sharing.
+    pub ratio: u64 = 0
+    /// Fetch files front to back so they can be watched early.
+    pub in_order: bool = false
+    /// Path of a video player; empty uses the system default.
+    pub player: str = ""
+    /// 0 picks a free port.
+    pub port: u64 = 0
+    pub dht: bool = true
+    pub map_port: bool = true
+    /// Refuse connections that are not encrypted.
+    pub encrypt: bool = false
+}
+
+priv fn flag(v: globin.bencode.Value, key: str, other: bool) -> bool {
+    if v.uint(key) is .Some(n) { n == 1 } else { other }
+}
+
+/// Reads saved choices. Anything missing or unreadable takes its default.
+pub fn parse(d: [u8], dir: str) -> Prefs {
+    let p = Prefs { dir: dir.clone() }
+    let v = globin.bencode.parse(d) ?? return p
+    if v.text("dir") is .Some(x) { if !x.is_empty() { p.dir = x.clone() } }
+    p.dht = flag(v, "dht", true)
+    p.down = v.uint("down") ?? 0
+    p.encrypt = flag(v, "encrypt", false)
+    p.in_order = flag(v, "in_order", false)
+    p.map_port = flag(v, "map", true)
+    p.player = v.text("player") ?? ""
+    p.port = std.num.min<u64>(v.uint("port") ?? 0, 65535)
+    p.ratio = v.uint("ratio") ?? 0
+    let t = v.uint("theme") ?? 0
+    p.theme = if t == 1 { .Light } else if t == 2 { .Dark } else { .System }
+    p.up = v.uint("up") ?? 0
+    p
+}
+
+priv fn put(mut b: std.bytes.Bytes, key: str, n: u64) {
+    globin.bencode.put_str(mut b, key)
+    globin.bencode.put_int(mut b, n.to_i64())
+}
+
+pub fn Prefs.encode(p: Prefs) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("d3:dir")
+    globin.bencode.put_str(mut b, p.dir)
+    put(mut b, "dht", if p.dht { 1 } else { 0 })
+    put(mut b, "down", p.down)
+    put(mut b, "encrypt", if p.encrypt { 1 } else { 0 })
+    put(mut b, "in_order", if p.in_order { 1 } else { 0 })
+    put(mut b, "map", if p.map_port { 1 } else { 0 })
+    b.push_str("6:player")
+    globin.bencode.put_str(mut b, p.player)
+    put(mut b, "port", p.port)
+    put(mut b, "ratio", p.ratio)
+    put(mut b, "theme", match p.theme { .System => 0, .Light => 1, .Dark => 2 })
+    put(mut b, "up", p.up)
+    b.push_str("e")
+    b
+}
+
+test "settings survive a save and a load" {
+    let p = Prefs { dir: "D:/Films", theme: .Dark, down: 900, ratio: 20, in_order: true, player: "C:/mpv.exe", port: 51413, dht: false, encrypt: true }
+    let q = parse(p.encode().view_of(), "X")
+    assert q.dir == "D:/Films" && q.theme == Theme.Dark && q.down == 900 && q.up == 0
+    assert q.ratio == 20 && q.in_order && q.player == "C:/mpv.exe" && q.port == 51413 && !q.dht && q.map_port && q.encrypt
+}
+
+test "a damaged settings file gives defaults" {
+    let q = parse(std.bytes.of_str("junk").view_of(), "D:/Downloads")
+    assert q.dir == "D:/Downloads" && q.theme == Theme.System && q.dht
+}

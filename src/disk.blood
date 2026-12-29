@@ -1,0 +1,239 @@
+/// Disk workers: hash finished pieces, write them, and read blocks for uploads. Each worker is an
+/// OS thread with its own queue and open-file cache, so hashing uses several cores and a slow disk
+/// never stops the network thread.
+namespace globin.disk
+
+priv const MAX_OPEN: u64 = 48
+
+pub struct Layout {
+    pub dir: str
+    pub files: Vec<globin.meta.File>
+    pub hashes: Vec<u8>
+    pub piece_len: u64
+    pub total: u64
+}
+
+pub enum Job {
+    Open { tid: u64, layout: Layout, create_empty: bool }
+    /// Hash and, if it matches, write.
+    Write { tid: u64, piece: u64, buf: std.bytes.Bytes }
+    /// Read `len` bytes as `piece` messages into `buf`, a used buffer or an empty one.
+    /// One message when `whole`, else one for each 16 KiB.
+    Read { tid: u64, conn: u64, piece: u64, begin: u64, len: u64, whole: bool, buf: std.bytes.Bytes }
+    /// Hash what is on disk.
+    Check { tid: u64, piece: u64 }
+    Close { tid: u64 }
+    Delete { tid: u64, layout: Layout }
+    Stop
+}
+
+pub enum Done {
+    Written { tid: u64, piece: u64, ok: bool, error: str, buf: std.bytes.Bytes }
+    /// `data` holds whole messages; `len` counts the file bytes in them.
+    Read { tid: u64, conn: u64, len: u64, data: std.bytes.Bytes, ok: bool }
+    Checked { tid: u64, piece: u64, ok: bool }
+    Closed { tid: u64 }
+}
+
+priv linear struct OpenFile { priv tid: u64, priv file: u64, priv writable: bool, priv used: u64, priv fd: std.os.Fd }
+
+priv struct Slot { priv tid: u64, priv layout: Layout }
+
+/// A run of bytes inside one file.
+@derive(Copy, Eq, Show)
+pub struct Run { pub file: u64, pub at: u64, pub from: u64, pub len: u64 }
+
+/// Splits `start..start+len` of the torrent into runs within files.
+pub fn runs(files: Vec<globin.meta.File>, start: u64, len: u64) -> Vec<Run> {
+    let lo: u64 = 0
+    let hi = files.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if files[mid].offset + files[mid].len <= start { lo = mid + 1 } else { hi = mid }
+    }
+    let out: Vec<Run> = []
+    let done: u64 = 0
+    while done < len && lo < files.len() {
+        let at = start + done - files[lo].offset
+        let n = std.num.min(files[lo].len - at, len - done)
+        if n > 0 { out.push(Run { file: lo, at, from: done, len: n }) }
+        done += n
+        lo += 1
+    }
+    out
+}
+
+pub fn full_path(dir: str, rel: str) -> str { std.path.join(dir, rel) }
+
+priv fn close_where(mut open: Vec<OpenFile>, tid: u64) needs { std.sys.Fs } {
+    let keep = Vec.new_linear<OpenFile>()
+    while open.try_pop() is .Some(f) {
+        if f.tid == tid {
+            let OpenFile { fd, .. } = move f
+            std.sys.Fs.close_quiet(move fd)
+        } else { keep.push_linear(move f) }
+    }
+    keep.drain_with({ move f => open.push_linear(move f) })
+}
+
+/// The cache slot of `file`, opened for writing when asked.
+priv fn ensure(mut open: Vec<OpenFile>, tid: u64, layout: Layout, file: u64, write: bool, clock: u64) -> u64 needs { std.sys.Fs, globin.win.Kernel } fails { std.sys.IoError } {
+    for i in 0..open.len_linear() {
+        if open[i].tid == tid && open[i].file == file {
+            if open[i].writable || !write { open[i].used = clock; return i }
+            let OpenFile { fd, .. } = open.swap_remove(i) ?? break
+            std.sys.Fs.close_quiet(move fd)
+            break
+        }
+    }
+    if open.len_linear() >= MAX_OPEN {
+        let old: u64 = 0
+        for i in 0..open.len_linear() { if open[i].used < open[old].used { old = i } }
+        if (try open.swap_remove(old)).ok() is .Some(f) {
+            let OpenFile { fd, .. } = move f
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+    let path = full_path(layout.dir, layout.files[file].path)
+    if write && !std.sys.Fs.exists(path)? {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? layout.dir)?
+        std.sys.Fs.close(std.sys.Fs.open(path, .ReadWriteCreate)?)?
+        globin.win.mark_sparse(path)
+    }
+    let fd = std.sys.Fs.open(path, if write { std.sys.OpenHow.ReadWriteCreate } else { std.sys.OpenHow.Read })?
+    open.push_linear(OpenFile { tid, file, writable: write, used: clock, fd: move fd })
+    open.len_linear() - 1
+}
+
+priv fn write_span(mut open: Vec<OpenFile>, tid: u64, layout: Layout, start: u64, data: [u8], clock: u64) needs { std.sys.Fs, globin.win.Kernel } fails { std.sys.IoError } {
+    for r in runs(layout.files, start, data.len()) {
+        if layout.files[r.file].pad { continue }
+        let i = ensure(mut open, tid, layout, r.file, true, clock)?
+        let _ = std.sys.Fs.write_at(open[i].fd, r.at, data[r.from..r.from + r.len])?
+    }
+}
+
+priv fn read_span(mut open: Vec<OpenFile>, tid: u64, layout: Layout, start: u64, len: u64, clock: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs, globin.win.Kernel } fails { std.sys.IoError } {
+    out.reserve(len)
+    for r in runs(layout.files, start, len) {
+        if layout.files[r.file].pad { out.resize(out.len() + r.len, 0); continue }
+        let i = ensure(mut open, tid, layout, r.file, false, clock)?
+        let got = std.sys.Fs.read_at(open[i].fd, r.at, r.len, mut out)?
+        if got < r.len { fail std.sys.IoError { path: layout.files[r.file].path.clone(), kind: .UnexpectedEof } }
+    }
+}
+
+priv fn hash_matches(layout: Layout, piece: u64, data: [u8]) -> bool {
+    let h = globin.meta.sha1(data)
+    layout.hashes.view_of()[piece * 20..piece * 20 + 20].eq(h.b)
+}
+
+priv fn delete_files(layout: Layout) needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    for f in layout.files {
+        if f.pad { continue }
+        let p = full_path(layout.dir, f.path)
+        let _ = try std.sys.Fs.remove(p)
+        // Remember each folder between the file and the save folder, deepest first.
+        let rel = f.path.clone()
+        loop {
+            let cut = rel.rfind("/") ?? 0
+            if cut == 0 { break }
+            rel = rel[0..cut].clone()
+            if !dirs.contains(rel) { dirs.push(rel.clone()) }
+        }
+    }
+    dirs.sort_by({ a, b => b.len().cmp(a.len()) })
+    // `remove` refuses a folder that still holds anything, so other files survive.
+    for d in dirs { let _ = try std.sys.Fs.remove(full_path(layout.dir, d)) }
+}
+
+/// Runs one worker until `Job.Stop`.
+pub fn worker(move jobs: std.sync.Channel<Job>, move to: globin.bus.Handle) needs { std.sys.Fs, globin.win.Kernel } {
+    let open = Vec.new_linear<OpenFile>()
+    let slots: Vec<Slot> = []
+    let clock: u64 = 0
+    let scratch = std.bytes.Bytes.new()
+    loop {
+        let got = try jobs.recv()
+        clock += 1
+        let .Ok(job) = move got else { break }
+        match move job {
+            .Stop => break
+            .Open { tid, layout, create_empty } => {
+                if create_empty {
+                    for f in layout.files {
+                        if f.len != 0 || f.pad { continue }
+                        let p = full_path(layout.dir, f.path)
+                        let _ = try std.sys.Fs.make_dir_all(std.path.parent(p) ?? "")
+                        if (try std.sys.Fs.open(p, .ReadWriteCreate)).ok() is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+                    }
+                }
+                slots.retain({ s => s.tid != tid })
+                slots.push(Slot { tid, layout: move layout })
+            }
+            .Write { tid, piece, buf } => {
+                let ok = false
+                let error = ""
+                if slots.find_index({ s => s.tid == tid }) is .Some(k) {
+                    ok = hash_matches(slots[k].layout, piece, buf.view_of())
+                    if ok {
+                        try { write_span(mut open, tid, slots[k].layout, piece * slots[k].layout.piece_len, buf.view_of(), clock)? }
+                        catch { std.sys.IoError { path, kind } => { ok = false; error = "${kind.message()}: $path" } }
+                    }
+                }
+                to.post(.Disk(.Written { tid, piece, ok, error, buf: move buf }))
+            }
+            .Read { tid, conn, piece, begin, len, whole, buf } => {
+                let ok = false
+                buf.clear()
+                if slots.find_index({ s => s.tid == tid }) is .Some(k) {
+                    // Leave room for the headers, read everything at once, then slide each block
+                    // down behind its header.
+                    let blocks: u64 = if len % 16384 == 0 { len / 16384 } else { 1 }
+                    // A lone request may be larger than 16 KiB and must come back whole.
+                    if whole { blocks = 1 }
+                    let head = blocks * 13
+                    let size = len / blocks
+                    buf.resize(head, 0)
+                    ok = (try read_span(mut open, tid, slots[k].layout, piece * slots[k].layout.piece_len + begin, len, clock, mut buf)).is_ok()
+                    if ok {
+                        for b in 0..blocks {
+                            let at = b * (size + 13)
+                            buf.put_u32_be(at, (size + 9).to_u32())
+                            buf.set(at + 4, globin.wire.PIECE)
+                            buf.put_u32_be(at + 5, piece.to_u32())
+                            buf.put_u32_be(at + 9, (begin + b * size).to_u32())
+                            if at + 13 != head + b * size { buf.copy_within(at + 13, head + b * size, size) }
+                        }
+                    }
+                }
+                to.post(.Disk(.Read { tid, conn, len, data: move buf, ok }))
+            }
+            .Check { tid, piece } => {
+                let ok = false
+                if slots.find_index({ s => s.tid == tid }) is .Some(k) {
+                    scratch.clear()
+                    let start = piece * slots[k].layout.piece_len
+                    let len = std.num.min(slots[k].layout.piece_len, slots[k].layout.total - start)
+                    if (try read_span(mut open, tid, slots[k].layout, start, len, clock, mut scratch)).is_ok() {
+                        ok = hash_matches(slots[k].layout, piece, scratch.view_of())
+                    }
+                }
+                to.post(.Disk(.Checked { tid, piece, ok }))
+            }
+            .Close { tid } => {
+                close_where(mut open, tid)
+                slots.retain({ s => s.tid != tid })
+                to.post(.Disk(.Closed { tid }))
+            }
+            .Delete { layout, .. } => delete_files(layout)
+        }
+    }
+    open.drain_with({ move f =>
+        let OpenFile { fd, .. } = move f
+        std.sys.Fs.close_quiet(move fd)
+    })
+    std.sync.Channel.release(move jobs)
+    to.release()
+}

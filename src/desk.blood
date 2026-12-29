@@ -1,0 +1,96 @@
+/// What the app asks of the desktop, for each system: open, reveal, copy, choose a file.
+/// Windows is called directly. Linux and macOS go through their standard command line tools.
+namespace globin.desk
+
+pub fn is_windows() -> bool { std.os.target() is .Windows }
+pub fn is_mac() -> bool { std.os.target() is .MacOs }
+
+/// Runs `argv` and returns what it printed. `None` when it is missing, fails or is cancelled.
+pub fn ask(argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+    cmd.stderr = .Null
+    let .Some(out) = (try std.sys.Process.run(cmd)).ok() else { return .None }
+    if out.status is .Code { code: 0 } { .Some(out.stdout.trim().clone()) } else { .None }
+}
+
+/// Runs `argv` without keeping its output: tools that stay behind would hold a pipe open.
+priv fn run(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let .Some(out) = (try std.sys.Process.run(cmd)).ok() else { return false }
+    out.status is .Code { code: 0 }
+}
+
+/// Opens a file with the program the user chose for it.
+pub fn open(path: str) -> bool needs { std.sys.Process, globin.win.Desk } {
+    if std.os.target() is .Windows { return globin.win.open_with(path, "") }
+    if is_mac() { run(["open", path.clone()]) } else { run(["xdg-open", path.clone()]) }
+}
+
+/// Opens an address in the given player.
+pub fn play_in(player: str, url: str) -> bool needs { std.sys.Process, globin.win.Desk } {
+    if std.os.target() is .Windows { return globin.win.open_with(player, "\"$url\"") }
+    // `setsid -f` leaves the player running on its own.
+    if is_mac() { run(["open", "-a", player.clone(), url.clone()]) } else { run(["setsid", "-f", player.clone(), url.clone()]) }
+}
+
+/// Shows a download in the file manager.
+pub fn reveal(dir: str, name: str) -> bool needs { std.sys.Process, globin.win.Desk } {
+    if std.os.target() is .Windows { return globin.win.reveal(std.path.join(dir, name)) }
+    if is_mac() { run(["open", "-R", std.path.join(dir, name)]) } else { run(["xdg-open", dir.clone()]) }
+}
+
+pub fn copy_text(s: str) -> bool needs { std.sys.Process, globin.win.Desk } {
+    if std.os.target() is .Windows { return globin.win.copy_text(s) }
+    if is_mac() { return run(["sh", "-c", "printf %s \"$$1\" | pbcopy", "sh", s.clone()]) }
+    run(["wl-copy", "--", s.clone()]) || run(["sh", "-c", "command -v xclip >/dev/null && printf %s \"$$1\" | xclip -selection clipboard", "sh", s.clone()])
+}
+
+/// Whether there is a file chooser. Linux has no single one, so it depends on what is installed.
+pub fn can_choose() -> bool needs { std.sys.Process } {
+    is_windows() || is_mac() || run(["sh", "-c", "command -v zenity || command -v kdialog"])
+}
+
+/// Asks for a file, of extension `ext` unless that is empty. `None` when cancelled.
+pub fn pick_file(title: str, ext: str) -> Option<str> needs { std.sys.Process, globin.win.Desk } {
+    if std.os.target() is .Windows { return globin.win.pick_file(title, if ext.is_empty() { "exe" } else { ext }) }
+    if is_mac() { return ask(["osascript", "-e", "POSIX path of (choose file with prompt \"$title\")"]) }
+    let glob = if ext.is_empty() { "*" } else { "*.$ext" }
+    chosen("zenity --file-selection --title=\"$$1\" --file-filter=\"$$2\"", "kdialog --title \"$$1\" --getopenfilename . \"$$2\"", title, glob)
+}
+
+/// Asks for a folder. `None` when cancelled.
+pub fn pick_folder(title: str) -> Option<str> needs { std.sys.Process, globin.win.Desk } {
+    if std.os.target() is .Windows { return globin.win.pick_folder(title) }
+    if is_mac() { return ask(["osascript", "-e", "POSIX path of (choose folder with prompt \"$title\")"]) }
+    chosen("zenity --file-selection --directory --title=\"$$1\"", "kdialog --title \"$$1\" --getexistingdirectory .", title, "")
+}
+
+priv fn chosen(gnome: str, kde: str, title: str, glob: str) -> Option<str> needs { std.sys.Process } {
+    let .Some(got) = ask(["sh", "-c", "if command -v zenity >/dev/null; then $gnome; else $kde; fi", "sh", title.clone(), glob.clone()]) else { return .None }
+    if got.is_empty() { .None } else { .Some(got) }
+}
+
+/// Where settings and unfinished torrents are kept.
+pub fn state_dir() -> str needs { std.sys.Env } {
+    // GLOBIN_STATE keeps tests away from the real settings and torrents.
+    if std.sys.Env.var_non_empty("GLOBIN_STATE") is .Some(d) { return d }
+    if is_windows() { return std.path.join(std.sys.Env.var_non_empty("LOCALAPPDATA") ?? ".", "Globin") }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    if is_mac() { return "$home/Library/Application Support/Globin" }
+    let data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "$home/.local/share"
+    "$data/globin"
+}
+
+pub fn downloads() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty(if is_windows() { "USERPROFILE" } else { "HOME" }) ?? "."
+    if is_windows() { "$home\\Downloads" } else { "$home/Downloads" }
+}
+
+/// Brings the window to the front. Elsewhere the system decides.
+pub fn raise(title: str) needs { globin.win.Desk } { if std.os.target() is .Windows { globin.win.raise(title) } }
+
+pub fn yield_front() needs { globin.win.Desk } { if std.os.target() is .Windows { globin.win.yield_front() } }

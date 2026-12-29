@@ -1,0 +1,152 @@
+/// Messages into the engine thread, and what it publishes for the window and the stream server.
+namespace globin.bus
+
+pub enum Cmd {
+    AddFile { data: Vec<u8>, dir: str, paused: bool }
+    AddMagnet { link: str, dir: str, paused: bool }
+    Pause { id: u64 }
+    Resume { id: u64 }
+    Remove { id: u64, files: bool }
+    Recheck { id: u64 }
+    Announce { id: u64 }
+    FilePrio { id: u64, file: u64, prio: u8 }
+    Sequential { id: u64, on: bool }
+    AddPeer { id: u64, addr: std.sys.SocketAddr }
+    AddTracker { id: u64, url: str }
+    Limits { down: u64, up: u64 }
+    /// Stop sharing at this upload ratio, in tenths (0 for never).
+    Ratio { tenths: u64 }
+    Dht { on: bool }
+    /// Refuse connections that are not encrypted.
+    Encrypt { on: bool }
+    /// Keep our port open on the router.
+    MapPort { on: bool }
+    /// Which torrent the window shows details for (0 for none).
+    Select { id: u64 }
+    /// A player reads `from..to` (torrent byte offsets). Zero length ends the window.
+    Window { id: u64, window: u64, from: u64, to: u64 }
+    /// A link or file path handed over by a second copy of the program.
+    Open { link: str }
+    Quit
+}
+
+pub enum Event {
+    Cmd(Cmd)
+    Disk(globin.disk.Done)
+    Tracker { tid: u64, url: str, reply: globin.tracker.Reply }
+    Resolved { host: str, port: u16, addrs: Vec<std.sys.SocketAddr>, why: Why }
+    WebPiece { tid: u64, url: str, piece: u64, data: Vec<u8>, ok: bool }
+    PortMapped { ok: bool, how: str }
+}
+
+/// Why a name was looked up.
+@derive(Copy, Eq, Show)
+pub enum Why { Bootstrap, Tracker(u64) }
+
+/// Work that blocks on the network, done by helper tasks.
+pub enum Chore {
+    Announce { tid: u64, url: str, request: str }
+    Resolve { host: str, port: u16, why: Why }
+    WebPiece { tid: u64, url: str, piece: u64, runs: Vec<WebRun> }
+    MapPort { port: u16 }
+    Stop
+}
+
+pub struct WebRun { pub url: str, pub at: u64, pub len: u64 }
+
+/// Sends events to the engine from any thread.
+pub linear struct Handle { priv sink: std.sync.Sink<Event>, priv waker: std.sys.Waker }
+
+pub fn Handle.new(move sink: std.sync.Sink<Event>, move waker: std.sys.Waker) -> Handle { Handle { sink: move sink, waker: move waker } }
+
+pub fn Handle.post(h: Handle, move e: Event) {
+    let _ = h.sink.send(move e)
+    h.waker.wake()
+}
+
+pub fn Handle.cmd(h: Handle, move c: Cmd) { h.post(.Cmd(move c)) }
+
+pub fn Handle.share(h: Handle) -> Handle { Handle { sink: h.sink.share(), waker: h.waker.share() } }
+
+pub fn Handle.release(move h: Handle) {
+    let Handle { sink, waker } = move h
+    std.sync.Sink.release(move sink)
+    waker.release()
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Metadata, Checking, Downloading, Seeding, Paused, Failed }
+
+pub struct Row {
+    pub id: u64
+    pub hash: str
+    pub name: str
+    pub phase: Phase
+    pub error: str
+    pub total: u64
+    /// Bytes in wanted files, and how many of them are verified.
+    pub wanted: u64
+    pub done: u64
+    pub down: u64
+    pub up: u64
+    pub downloaded: u64
+    pub uploaded: u64
+    pub peers: u64
+    pub seeds: u64
+    pub known: u64
+    pub checked: u64
+    pub pieces: u64
+    pub sequential: bool
+    pub streaming: bool
+    pub dir: str
+    pub magnet: str
+}
+
+pub struct FileRow { pub index: u64, pub path: str, pub len: u64, pub done: u64, pub prio: u8 }
+
+pub struct PeerRow {
+    pub addr: str
+    pub client: str
+    pub down: u64
+    pub up: u64
+    pub progress: f32
+    pub flags: str
+}
+
+pub struct TrackerRow { pub url: str, pub status: str, pub seeds: u64, pub leeches: u64 }
+
+/// The selected torrent, in depth.
+pub struct Detail {
+    pub id: u64 = 0
+    pub files: Vec<FileRow> = []
+    pub peers: Vec<PeerRow> = []
+    pub trackers: Vec<TrackerRow> = []
+    /// Up to 240 cells, each how complete that part is (0 to 255).
+    pub map: Vec<u8> = []
+}
+
+pub struct Snap {
+    pub rows: Vec<Row> = []
+    pub detail: Detail = Detail {}
+    pub down: u64 = 0
+    pub up: u64 = 0
+    pub dht_nodes: u64 = 0
+    pub port: u16 = 0
+    pub mapped: str = ""
+    pub notice: str = ""
+    pub notice_seq: u64 = 0
+    /// Links waiting for the window to show its add dialog.
+    pub opened: Vec<str> = []
+    pub rev: u64 = 0
+}
+
+/// What the stream server needs to serve a torrent's files from disk.
+pub struct Media {
+    pub id: u64
+    pub hash: str
+    pub layout: globin.disk.Layout
+    pub have: globin.bits.Bits
+    pub ready: bool
+}
+
+pub struct Shelf { pub items: Vec<Media> = [] }

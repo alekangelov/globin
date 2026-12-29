@@ -1,0 +1,107 @@
+/// Tracker announces: HTTP(S) requests and replies (BEP 3, 23) and the UDP protocol (BEP 15).
+namespace globin.tracker
+
+@derive(Copy, Eq, Show)
+pub enum What { None, Started, Completed, Stopped }
+
+pub struct Reply {
+    pub error: str = ""
+    pub interval: u64 = 1800
+    pub seeds: u64 = 0
+    pub leeches: u64 = 0
+    pub peers: Vec<std.sys.SocketAddr> = []
+}
+
+pub struct Stats { pub up: u64, pub down: u64, pub left: u64, pub port: u16, pub key: u32 }
+
+pub fn Reply.failed(why: str) -> Reply { Reply { error: why.clone() } }
+
+/// Builds an HTTP announce URL.
+pub fn http_url(url: str, hash: globin.meta.Hash20, id: globin.meta.Hash20, s: Stats, what: What) -> str {
+    let u = url.clone()
+    u.push(if url.contains("?") { "&" } else { "?" })
+    u.push("info_hash=")
+    std.url.encode_component_bytes(mut u, hash.b)
+    u.push("&peer_id=")
+    std.url.encode_component_bytes(mut u, id.b)
+    u.push("&port=${s.port}&uploaded=${s.up}&downloaded=${s.down}&left=${s.left}&compact=1&numwant=200&key=${s.key}")
+    match what {
+        .Started => u.push("&event=started")
+        .Completed => u.push("&event=completed")
+        .Stopped => u.push("&event=stopped")
+        .None => {}
+    }
+    u
+}
+
+pub fn parse_http(body: [u8]) -> Reply {
+    let v = globin.bencode.parse(body) ?? return Reply.failed("Not a tracker reply")
+    if v.text("failure reason") is .Some(e) { return Reply.failed(e) }
+    let r = Reply {}
+    r.interval = clamp_interval(v.uint("interval") ?? 1800)
+    r.seeds = v.uint("complete") ?? 0
+    r.leeches = v.uint("incomplete") ?? 0
+    if v.field("peers") is .Some(ps) {
+        if ps is .Str(raw) { globin.wire.read_compact(raw.view_of(), false, mut r.peers) }
+        if ps is .List(items) {
+            for i in 0..items.len() {
+                let port = items[i].uint("port") ?? 0
+                let ip = items[i].text("ip") ?? ""
+                if port > 0 && port < 65536 {
+                    if (try std.sys.SocketAddr.parse_ip(ip, port.to_u16())).ok() is .Some(a) { r.peers.push(a) }
+                }
+            }
+        }
+    }
+    if v.bytes("peers6") is .Some(raw) { globin.wire.read_compact(raw.view_of(), true, mut r.peers) }
+    r
+}
+
+pub fn clamp_interval(s: u64) -> u64 { std.num.clamp<u64>(s, 60, 7200) }
+
+pub const UDP_MAGIC: u64 = 0x41727101980
+
+pub fn udp_connect(tx: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(UDP_MAGIC)
+    b.push_u32_be(0)
+    b.push_u32_be(tx)
+    b
+}
+
+pub fn udp_announce(conn: u64, tx: u32, hash: globin.meta.Hash20, id: globin.meta.Hash20, s: Stats, what: What) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(conn)
+    b.push_u32_be(1)
+    b.push_u32_be(tx)
+    b.push_bytes(hash.b)
+    b.push_bytes(id.b)
+    b.push_u64_be(s.down)
+    b.push_u64_be(s.left)
+    b.push_u64_be(s.up)
+    b.push_u32_be(match what { .None => 0, .Completed => 1, .Started => 2, .Stopped => 3 })
+    b.push_u32_be(0)
+    b.push_u32_be(s.key)
+    b.push_u32_be(200)
+    b.push_u16_be(s.port)
+    b
+}
+
+/// Reads the body of a UDP announce reply (`v6` when the tracker answered over IPv6).
+pub fn parse_udp(d: [u8], v6: bool) -> Reply {
+    if d.len() < 20 { return Reply.failed("Short tracker reply") }
+    let r = Reply {}
+    r.interval = clamp_interval(globin.wire.be32(d, 8).to_u64())
+    r.leeches = globin.wire.be32(d, 12).to_u64()
+    r.seeds = globin.wire.be32(d, 16).to_u64()
+    globin.wire.read_compact(d[20..], v6, mut r.peers)
+    r
+}
+
+/// Splits `udp://host:port/...`.
+pub fn udp_host(url: str) -> Option<(str, u16)> {
+    let u = std.url.parse(url) ?? return .None
+    let port = u.port?
+    if u.host.is_empty() { return .None }
+    .Some((u.host.clone(), port))
+}

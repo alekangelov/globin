@@ -1,0 +1,31 @@
+/// One window per user: a second start hands its link to the copy that is already running.
+namespace globin.once
+
+priv fn note(state_dir: str) -> str { std.path.join(state_dir, "running") }
+
+/// Gives `link` (or nothing) to a running copy. Returns false when there is none.
+pub fn hand_over(state_dir: str, link: str) -> bool needs { std.sys.Fs, std.sys.Net } {
+    let .Some(raw) = (try std.sys.Fs.read(note(state_dir))).ok() else { return false }
+    let text = std.bytes.to_str(raw.view_of()) ?? return false
+    let parts = text.split(" ")
+    if parts.len() != 2 { return false }
+    let port = (try std.num.parse_u64(parts[0])).ok() ?? return false
+    if port == 0 || port > 65535 { return false }
+    // A note left by a crash points at nothing, or at a program that will not know the token.
+    let .Some(fd) = move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .Some(std.os.Timespec { sec: 2, nsec: 0 }))).ok() else { return false }
+    let path = "/${parts[1]}/add/"
+    std.url.encode_component_bytes(mut path, std.bytes.of_str(link).view_of())
+    let buf = std.bytes.Bytes.new()
+    if (try std.sys.Net.send(fd, std.bytes.of_str("POST $path HTTP/1.0\r\nHost: 127.0.0.1:$port\r\n\r\n").view_of())).is_ok() {
+        let _ = try std.sys.Net.recv_upto(fd, mut buf, 4096)
+    }
+    std.sys.Net.close_quiet(move fd)
+    buf.into_str_lossy().starts_with("HTTP/1.1 200 ")
+}
+
+/// Lets later starts find this copy.
+pub fn announce(state_dir: str, port: u16, token: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write_atomic(note(state_dir), std.bytes.of_str("$port $token").view_of())
+}
+
+pub fn retire(state_dir: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(note(state_dir)) }

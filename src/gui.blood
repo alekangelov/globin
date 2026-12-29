@@ -1,0 +1,642 @@
+/// The desktop window: toolbar, filter sidebar, torrent table, details and status bar.
+namespace globin.gui
+
+@derive(Copy, Eq, Show)
+pub enum Page { Torrents, Settings }
+
+/// A setting changed with one click.
+@derive(Copy, Eq, Show)
+pub enum Choice { Theme(u64), InOrder, Dht, MapPort, Encrypt, Links, Ratio(u64) }
+
+/// A setting that is typed.
+@derive(Copy, Eq, Show)
+pub enum Entry { Home, Down, Up, Player, Port }
+
+@derive(Copy, Eq, Show)
+pub enum Filter { All, Downloading, Seeding, Paused }
+
+@derive(Copy, Eq, Show)
+pub enum Tab { General, Files, Peers, Trackers }
+
+@derive(Copy, Eq, Show)
+pub enum Sort { Name, Size, Progress, Status, Peers, Down, Up, Eta }
+
+@derive(Copy, Eq, Show)
+pub enum Act { Toggle, Remove, RemoveFiles, Play, Folder, Recheck, Announce, Sequential, CopyLink }
+
+@derive(Eq)
+pub enum Msg {
+    Tick
+    Pick(u64)
+    Show(Filter)
+    Open(Tab)
+    By(Sort)
+    Do(Act)
+    OpenAdd
+    CloseAdd
+    Link(str)
+    Dir(str)
+    Browse
+    BrowseDir
+    Confirm
+    AskRemove
+    CloseRemove
+    Search(str)
+    Prio(u64)
+    Go(Page)
+    Choose(Choice)
+    Write(Entry, str)
+    BrowsePlayer
+    BrowseHome
+}
+
+pub struct State {
+    pub look: globin.look.Look
+    pub snap: globin.bus.Snap = globin.bus.Snap {}
+    pub sel: u64 = 0
+    pub filter: Filter = .All
+    pub tab: Tab = .General
+    pub sort: Sort = .Name
+    pub desc: bool = false
+    pub search: str = ""
+    pub adding: bool = false
+    pub removing: bool = false
+    pub link: str = ""
+    pub dir: str
+    pub error: str = ""
+    pub down: Vec<f32> = Vec.filled<f32>(60, 0.0)
+    pub up: Vec<f32> = Vec.filled<f32>(60, 0.0)
+    pub ticks: u64 = 0
+    pub page: Page = .Torrents
+    pub prefs: globin.prefs.Prefs
+    pub state_dir: str
+    pub restart: bool = false
+    pub newest: u64 = 0
+    /// Whether the system opens magnet links with us.
+    pub links: bool = false
+    pub choose: bool = false
+    /// Links from later starts, waiting for the dialog.
+    pub queue: Vec<str> = []
+}
+
+pub fn size_text(n: u64) -> str {
+    let units = ["B", "KB", "MB", "GB", "TB"]
+    let x = n
+    let rem: u64 = 0
+    let u: u64 = 0
+    while x >= 1024 && u < 4 { rem = x % 1024; x = x / 1024; u += 1 }
+    if u == 0 || x >= 100 { "$x ${units[u]}" } else { "$x.${rem * 10 / 1024} ${units[u]}" }
+}
+
+pub fn rate_text(n: u64) -> str { if n < 1024 { "" } else { "${size_text(n)}/s" } }
+
+pub fn time_text(s: u64) -> str {
+    if s >= 86400 { "${s / 86400}d ${s % 86400 / 3600}h" }
+    else if s >= 3600 { "${s / 3600}h ${s % 3600 / 60}m" }
+    else if s >= 60 { "${s / 60}m ${s % 60}s" }
+    else { "${s}s" }
+}
+
+pub fn eta_secs(r: globin.bus.Row) -> u64 {
+    if r.phase != globin.bus.Phase.Downloading || r.down < 1024 { return std.u64.MAX }
+    (r.wanted - r.done) / r.down
+}
+
+pub fn status_text(r: globin.bus.Row) -> str {
+    match r.phase {
+        .Metadata => "Getting details"
+        .Checking => "Checking ${r.checked * 100 / std.num.max<u64>(r.pieces, 1)}%"
+        .Downloading => if r.streaming { "Streaming" } else if r.peers == 0 { "Looking for peers" } else { "Downloading" }
+        .Seeding => "Seeding"
+        .Paused => "Paused"
+        .Failed => "Error"
+    }
+}
+
+priv fn permille(r: globin.bus.Row) -> u64 { if r.wanted == 0 { 0 } else { r.done * 1000 / r.wanted } }
+
+priv fn shown(f: Filter, r: globin.bus.Row) -> bool {
+    match f {
+        .All => true
+        .Downloading => r.phase == globin.bus.Phase.Downloading || r.phase == globin.bus.Phase.Metadata || r.phase == globin.bus.Phase.Checking
+        .Seeding => r.phase == globin.bus.Phase.Seeding
+        .Paused => r.phase == globin.bus.Phase.Paused || r.phase == globin.bus.Phase.Failed
+    }
+}
+
+/// The rows to list, filtered and sorted.
+pub fn visible(s: State) -> Vec<globin.bus.Row> {
+    let q = s.search.ascii_lower_str()
+    let out: Vec<globin.bus.Row> = []
+    for r in s.snap.rows { if shown(s.filter, r) && (q.is_empty() || r.name.ascii_lower_str().contains(q)) { out.push(r.clone()) } }
+    let by = s.sort
+    let desc = s.desc
+    out.sort_by({ a, b =>
+        let o = match by {
+            .Name => a.name.ascii_lower_str().cmp(b.name.ascii_lower_str())
+            .Size => a.total.cmp(b.total)
+            .Progress => permille(a).cmp(permille(b))
+            .Status => status_text(a).cmp(status_text(b))
+            .Peers => a.peers.cmp(b.peers)
+            .Down => a.down.cmp(b.down)
+            .Up => a.up.cmp(b.up)
+            .Eta => eta_secs(a).cmp(eta_secs(b))
+        }
+        if desc { o.reverse() } else { o }
+    })
+    out
+}
+
+pub fn State.row(s: State) -> Option<globin.bus.Row> {
+    for r in s.snap.rows { if r.id == s.sel { return .Some(r.clone()) } }
+    .None
+}
+
+// ---------------------------------------------------------------- drawing
+
+priv fn ink(mut v: ui.View<Msg>, size: f32, face: u8, c: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font { size_pt: size, face, explicit_face: true }, color: .Some(c) })
+}
+
+priv fn right(mut v: ui.View<Msg>, size: f32, c: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font { size_pt: size, align: .Right }, color: .Some(c), text_align: .Some(.Right) })
+}
+
+/// A cell of fixed width with its text centred vertically.
+priv fn cell(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, st: ui.StyleId) {
+    v.row(key, ui.Box { w, h: .Fill, align: .Center }) { mut v => v.text_box("t", text, .Fill, .Hug, st) }
+}
+
+/// A 16 point line icon. Windows and macOS have an icon font; on Linux we draw the shapes.
+priv fn glyph(mut v: ui.View<Msg>, name: str, ink: ui.Color) {
+    if globin.desk.is_windows() || globin.desk.is_mac() {
+        v.icon("i", name, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { pt_size: 14.0, tint: .Color { color: ink } })
+        return
+    }
+    let lines = strokes(name)
+    v.canvas("i", ui.Size { w: 16.0, h: 16.0 }) { mut c, _ =>
+        let st = ui.canvas.StrokeStyle { width: 1.4, ink, caps: ui.CAP_ROUND }
+        for l in lines { c.line(ui.canvas.Pt.new(l.0, l.1), ui.canvas.Pt.new(l.2, l.3), st) }
+        if name == "gearshape" { c.arc(ui.canvas.Pt.new(8.0, 8.0), 3.8, 0.0, 6.283, st); c.arc(ui.canvas.Pt.new(8.0, 8.0), 1.4, 0.0, 6.283, st) }
+        if name == "arrow.clockwise" { c.arc(ui.canvas.Pt.new(8.0, 8.0), 5.2, 0.0, 5.2, st) }
+    }
+}
+
+/// The straight lines of an icon as (x0, y0, x1, y1).
+priv fn strokes(name: str) -> Vec<(f32, f32, f32, f32)> {
+    if name == "plus" { return [(8.0, 2.5, 8.0, 13.5), (2.5, 8.0, 13.5, 8.0)] }
+    if name.starts_with("play") { return [(4.5, 2.8, 4.5, 13.2), (4.5, 13.2, 13.0, 8.0), (13.0, 8.0, 4.5, 2.8)] }
+    if name.starts_with("pause") { return [(5.5, 3.0, 5.5, 13.0), (10.5, 3.0, 10.5, 13.0)] }
+    if name == "folder" { return [(2.0, 13.0, 2.0, 3.5), (2.0, 3.5, 6.0, 3.5), (6.0, 3.5, 7.5, 5.5), (7.5, 5.5, 14.0, 5.5), (14.0, 5.5, 14.0, 13.0), (14.0, 13.0, 2.0, 13.0)] }
+    if name == "trash" { return [(2.5, 4.0, 13.5, 4.0), (6.0, 4.0, 6.0, 2.2), (6.0, 2.2, 10.0, 2.2), (10.0, 2.2, 10.0, 4.0), (4.0, 4.0, 4.6, 13.8), (4.6, 13.8, 11.4, 13.8), (11.4, 13.8, 12.0, 4.0)] }
+    if name == "arrow.down" { return [(8.0, 2.5, 8.0, 13.5), (3.5, 9.0, 8.0, 13.5), (12.5, 9.0, 8.0, 13.5)] }
+    if name == "arrow.up" { return [(8.0, 13.5, 8.0, 2.5), (3.5, 7.0, 8.0, 2.5), (12.5, 7.0, 8.0, 2.5)] }
+    if name == "gearshape" { return [(8.0, 1.6, 8.0, 4.2), (8.0, 11.8, 8.0, 14.4), (1.6, 8.0, 4.2, 8.0), (11.8, 8.0, 14.4, 8.0), (3.5, 3.5, 5.3, 5.3), (10.7, 10.7, 12.5, 12.5), (3.5, 12.5, 5.3, 10.7), (10.7, 5.3, 12.5, 3.5)] }
+    if name == "arrow.clockwise" { return [(13.2, 8.0, 14.8, 5.6), (13.2, 8.0, 10.8, 6.6)] }
+    if name == "link" { return [(5.5, 8.0, 10.5, 8.0), (6.5, 5.0, 4.0, 5.0), (4.0, 5.0, 2.0, 8.0), (2.0, 8.0, 4.0, 11.0), (4.0, 11.0, 6.5, 11.0), (9.5, 5.0, 12.0, 5.0), (12.0, 5.0, 14.0, 8.0), (14.0, 8.0, 12.0, 11.0), (12.0, 11.0, 9.5, 11.0)] }
+    if name == "text.alignleft" { return [(2.5, 4.0, 13.5, 4.0), (2.5, 8.0, 10.0, 8.0), (2.5, 12.0, 6.5, 12.0)] }
+    [(2.5, 4.0, 13.5, 4.0), (2.5, 8.0, 13.5, 8.0), (2.5, 12.0, 13.5, 12.0)]
+}
+
+/// A toolbar button: icon, label, and the standard hover fill.
+priv fn tool(mut v: ui.View<Msg>, k: globin.look.Look, key: str, icon: str, label: str, on: bool, msg: Msg) {
+    let c = if on { k.text } else { k.dim.with_alpha(0.45) }
+    let st = v.style(ui.Style { radius: k.radius, pad: ui.Insets.xy(10.0, 0.0), hover_bg: if on { .Some(k.hover) } else { .None }, pressed_bg: if on { .Some(k.pick) } else { .None } })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, style: st }) { mut v =>
+        glyph(mut v, icon, c)
+        if !label.is_empty() { v.text("t", label, ink(mut v, 14.0, ui.FACE_REGULAR, c)) }
+    }
+    v.describe_click_label(label)
+    if on { v.on_click(msg.clone()) }
+}
+
+priv fn rule(mut v: ui.View<Msg>, k: globin.look.Look, key: str) {
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(k.line) }) })
+}
+
+priv fn bar(mut v: ui.View<Msg>, k: globin.look.Look, w: f32, r: globin.bus.Row) {
+    let part = permille(r).to_f32() / 1000.0 * w
+    let c = if r.phase == globin.bus.Phase.Paused { k.dim } else if r.phase == globin.bus.Phase.Failed { k.bad } else { k.accent }
+    v.row("bar", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 4.0 }, style: v.style(ui.Style { bg: .Some(k.track), radius: 2.0 }) }) { mut v =>
+        if part >= 1.0 { v.rect("f", ui.Box { w: .Fixed { pt: part }, h: .Fixed { pt: 4.0 }, style: v.style(ui.Style { bg: .Some(c), radius: 2.0 }) }) }
+    }
+}
+
+priv fn toolbar(s: State, mut v: ui.View<Msg>) {
+    let k = s.look
+    let row = s.row()
+    let have = row is .Some(_)
+    let stopped = if row is .Some(r) { r.phase == globin.bus.Phase.Paused || r.phase == globin.bus.Phase.Failed } else { false }
+    let media = if row is .Some(r) { r.total > 0 } else { false }
+    v.row("tools", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, gap: 2.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        tool(mut v, k, "add", "plus", "Add torrent", true, .OpenAdd)
+        v.rect("s1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 22.0 }, style: v.style(ui.Style { bg: .Some(k.line) }) })
+        tool(mut v, k, "play", "play.fill", "Play", media, .Do(.Play))
+        tool(mut v, k, "toggle", if stopped { "arrow.down.circle" } else { "pause.fill" }, if stopped { "Resume" } else { "Pause" }, have, .Do(.Toggle))
+        tool(mut v, k, "folder", "folder", "Open folder", have, .Do(.Folder))
+        tool(mut v, k, "remove", "trash", "Remove", have, .AskRemove)
+        v.space()
+        let spec = input(mut v, k, k.layer, .Fixed { pt: 220.0 }, s.search.is_empty(), false)
+        v.field("search", "Search", s.search, spec, { move t => .Search(move t) })
+    }
+}
+
+priv fn sidebar(s: State, mut v: ui.View<Msg>) {
+    let k = s.look
+    v.col("side", ui.Box { w: .Fixed { pt: 176.0 }, h: .Fill, gap: 2.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+        let items = [(Filter.All, "tray", "All"), (Filter.Downloading, "arrow.down", "Downloading"), (Filter.Seeding, "arrow.up", "Seeding"), (Filter.Paused, "pause.fill", "Paused")]
+        for i in 0..items.len() {
+            let (f, icon, label) = items[i]
+            let on = s.filter == f && s.page == Page.Torrents
+            let n = s.snap.rows.count({ r => shown(f, r) })
+            let st = v.style(ui.Style { radius: k.radius, bg: if on { .Some(k.pick) } else { .None }, hover_bg: .Some(k.hover), pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 } })
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 10.0, align: .Center, style: st }) { mut v =>
+                v.rect("mark", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 16.0 }, style: v.style(ui.Style { radius: 1.5, bg: if on && k.marks { .Some(k.accent) } else { .None } }) })
+                glyph(mut v, icon, k.text)
+                v.text_box("t", label, .Fill, .Hug, ink(mut v, 14.0, ui.FACE_REGULAR, k.text))
+                v.text("n", "$n", ink(mut v, 12.0, ui.FACE_REGULAR, k.dim))
+            }
+            v.on_click(.Show(f))
+        }
+        v.spacer("push", .Fill, .Fill)
+        let on = s.page == Page.Settings
+        let st = v.style(ui.Style { radius: k.radius, bg: if on { .Some(k.pick) } else { .None }, hover_bg: .Some(k.hover) })
+        v.row("settings", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 10.0, align: .Center, style: st }) { mut v =>
+            v.rect("mark", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 16.0 }, style: v.style(ui.Style { radius: 1.5, bg: if on && k.marks { .Some(k.accent) } else { .None } }) })
+            glyph(mut v, "gearshape", k.text)
+            v.text_box("t", "Settings", .Fill, .Hug, ink(mut v, 14.0, ui.FACE_REGULAR, k.text))
+        }
+        v.on_click(.Go(.Settings))
+    }
+}
+
+priv const BAR_W: f32 = 110.0
+
+priv fn widths() -> [f32; 7] { [80.0, 170.0, 130.0, 70.0, 92.0, 92.0, 80.0] }
+
+priv fn title(s: State, by: Sort, label: str) -> str {
+    if s.sort != by { return label.clone() }
+    if s.desc { "$label ↓" } else { "$label ↑" }
+}
+
+priv fn header(s: State, mut v: ui.View<Msg>) {
+    let k = s.look
+    let w = widths()
+    let names = [(Sort.Size, "Size"), (Sort.Progress, "Progress"), (Sort.Status, "Status"), (Sort.Peers, "Peers"), (Sort.Down, "Down"), (Sort.Up, "Up"), (Sort.Eta, "Time left")]
+    let hov = v.style(ui.Style { hover_bg: .Some(k.hover), radius: k.radius, pad: ui.Insets.xy(6.0, 0.0) })
+    v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        let st = ink(mut v, 12.0, ui.FACE_REGULAR, k.dim)
+        v.row("name", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, style: hov }) { mut v => v.text("t", title(s, Sort.Name, "Name"), st) }
+        v.on_click(.By(.Name))
+        for i in 0..names.len() {
+            let (by, label) = names[i]
+            v.row_ix(i, ui.Box { w: .Fixed { pt: w[i] }, h: .Fixed { pt: 28.0 }, align: .Center, style: hov }) { mut v => v.text("t", title(s, by, label), st) }
+            v.on_click(.By(by))
+        }
+    }
+}
+
+priv fn table(s: State, mut v: ui.View<Msg>) {
+    let k = s.look
+    let w = widths()
+    let rows = visible(s)
+    if rows.len() == 0 {
+        v.col("none", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+            v.text("a", if s.snap.rows.len() == 0 { "No torrents yet" } else { "Nothing matches" }, ink(mut v, 20.0, ui.FACE_SEMIBOLD, k.text))
+            if s.snap.rows.len() == 0 { v.text("b", "Add a magnet link or a .torrent file to start.", ink(mut v, 14.0, ui.FACE_REGULAR, k.dim)) }
+        }
+        return
+    }
+    v.scroll("rows", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        let main = ink(mut v, 14.0, ui.FACE_REGULAR, k.text)
+        let dim = ink(mut v, 13.0, ui.FACE_REGULAR, k.dim)
+        for r in rows {
+            let on = r.id == s.sel
+            let st = v.style(ui.Style { radius: k.radius, bg: if on { .Some(k.pick) } else { .None }, hover_bg: .Some(if on { k.pick } else { k.hover }) })
+            v.row_ix(r.id, ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: st }) { mut v =>
+                v.row("name", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v => v.text_box("t", r.name, .Fill, .Fixed { pt: 20.0 }, main) }
+                let pad = ui.Insets.xy(6.0, 0.0)
+                let texts = [if r.total == 0 { "" } else { size_text(r.total) }, "", status_text(r), "${r.peers}", rate_text(r.down), rate_text(r.up), if eta_secs(r) == std.u64.MAX { "" } else { time_text(eta_secs(r)) }]
+                for i in 0..texts.len() {
+                    v.row_ix(i, ui.Box { w: .Fixed { pt: w[i] }, h: .Fill, gap: 8.0, align: .Center, pad }) { mut v =>
+                        if i == 1 {
+                            bar(mut v, k, BAR_W, r)
+                            v.text("p", "${permille(r) / 10}%", dim)
+                        } else { v.text("t", texts[i], if i == 4 && r.down >= 1024 { main } else { dim }) }
+                    }
+                }
+            }
+            v.on_click(.Pick(r.id))
+        }
+    }
+}
+
+priv fn level(x: f32, top: f32, h: f32) -> f32 { h - 2.0 - x / top * (h - 10.0) }
+
+/// Speed over the last minute.
+priv fn graph(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let k = s.look
+    let top: f32 = 1024.0
+    for x in s.down { if x > top { top = x } }
+    for x in s.up { if x > top { top = x } }
+    let down = s.down.clone()
+    let up = s.up.clone()
+    v.canvas("graph", ui.Size { w, h }) { mut c, _ =>
+        let step = w / 59.0
+        for i in 0..3u64 {
+            let gy = h * (i.to_f32() + 1.0) / 4.0
+            c.line(ui.canvas.Pt.new(0.0, gy), ui.canvas.Pt.new(w, gy), ui.canvas.StrokeStyle { width: 1.0, ink: k.line })
+        }
+        for i in 0..59u64 {
+            let x0 = i.to_f32() * step
+            let a = ui.canvas.Pt.new(x0, level(down[i], top, h))
+            let b = ui.canvas.Pt.new(x0 + step, level(down[i + 1], top, h))
+            let fill = k.accent.with_alpha(0.18)
+            c.tri_solid(a, b, ui.canvas.Pt.new(x0, h), fill, 0)
+            c.tri_solid(b, ui.canvas.Pt.new(x0 + step, h), ui.canvas.Pt.new(x0, h), fill, 0)
+            c.line(a, b, ui.canvas.StrokeStyle { width: 2.0, ink: k.accent, caps: ui.CAP_ROUND })
+            c.line(ui.canvas.Pt.new(x0, level(up[i], top, h)), ui.canvas.Pt.new(x0 + step, level(up[i + 1], top, h)), ui.canvas.StrokeStyle { width: 1.5, ink: k.dim, caps: ui.CAP_ROUND })
+        }
+    }
+    v.describe_image("Download and upload speed over the last minute, up to ${size_text(top.to_u64())} per second")
+}
+
+priv fn fact(mut v: ui.View<Msg>, k: globin.look.Look, i: u64, name: str, value: str) {
+    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center }) { mut v =>
+        v.text_box("k", name, .Fixed { pt: 96.0 }, .Hug, ink(mut v, 13.0, ui.FACE_REGULAR, k.dim))
+        v.text_box("v", value, .Fill, .Fixed { pt: 18.0 }, ink(mut v, 13.0, ui.FACE_REGULAR, k.text))
+    }
+}
+
+priv fn general(s: State, r: globin.bus.Row, mut v: ui.View<Msg>) {
+    let k = s.look
+    let gw = std.num.max<f32>(v.width() - 176.0 - 400.0, 200.0)
+    v.row("general", ui.Box { w: .Fill, h: .Fill, gap: 24.0, pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
+        graph(s, mut v, gw, 140.0)
+        v.col("facts", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            fact(mut v, k, 0, "Downloaded", "${size_text(r.done)} of ${size_text(r.wanted)}")
+            fact(mut v, k, 1, "Uploaded", size_text(r.uploaded))
+            fact(mut v, k, 2, "Peers", "${r.peers} connected, ${r.seeds} complete, ${r.known} known")
+            fact(mut v, k, 3, "Saved in", r.dir)
+            if !r.error.is_empty() { fact(mut v, k, 4, "Error", r.error) }
+            let map = s.snap.detail.map
+            if map.len() > 0 {
+                v.spacer("gap", .Fill, .Fixed { pt: 8.0 })
+                v.row("map", ui.Box { w: .Fixed { pt: 320.0 }, h: .Fixed { pt: 10.0 } }) { mut v =>
+                    // Equal neighbours merge into one run.
+                    let i: u64 = 0
+                    while i < map.len() {
+                        let j = i + 1
+                        while j < map.len() && map[j] == map[i] { j += 1 }
+                        let c = ui.Color.mix_srgb(k.track, k.accent, map[i].to_f32() / 255.0)
+                        v.rect("m$i", ui.Box { w: .Fixed { pt: (j - i).to_f32() * 320.0 / map.len().to_f32() }, h: .Fill, style: v.style(ui.Style { bg: .Some(c) }) })
+                        i = j
+                    }
+                }
+            }
+            v.row("more", ui.Box { w: .Hug, h: .Fixed { pt: 40.0 }, align: .Center }) { mut v =>
+                tool(mut v, k, "seq", if r.sequential { "checkmark" } else { "text.alignleft" }, "In order", true, .Do(.Sequential))
+                tool(mut v, k, "check", "arrow.clockwise", "Recheck", true, .Do(.Recheck))
+                tool(mut v, k, "copy", "link", "Copy link", true, .Do(.CopyLink))
+            }
+        }
+    }
+}
+
+/// A plain table of text for the Files, Peers and Trackers tabs.
+priv fn grid(s: State, mut v: ui.View<Msg>, heads: Vec<str>, w: Vec<f32>, rows: Vec<Vec<str>>, click: Option<Tab>) {
+    let k = s.look
+    v.scroll("grid", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(14.0, 4.0) }) { mut v =>
+        let dim = ink(mut v, 12.0, ui.FACE_REGULAR, k.dim)
+        let main = ink(mut v, 13.0, ui.FACE_REGULAR, k.text)
+        for n in 0..rows.len() + 1 {
+            let hover = if n > 0 && click is .Some(_) { v.style(ui.Style { hover_bg: .Some(k.hover), radius: k.radius }) } else { ui.StyleId.none() }
+            v.row_ix(n, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, gap: 12.0, align: .Center, style: hover }) { mut v =>
+                for i in 0..heads.len() {
+                    let t = if n == 0 { heads[i].clone() } else { rows[n - 1][i].clone() }
+                    let size = if w[i] == 0.0 { ui.Sizing.Fill } else { ui.Sizing.Fixed { pt: w[i] } }
+                    v.row_ix(i, ui.Box { w: size, h: .Fill, align: .Center }) { mut v => v.text_box("t", t, .Fill, .Fixed { pt: 18.0 }, if n == 0 { dim } else { main }) }
+                }
+            }
+            if n > 0 && click is .Some(_) { v.on_click(.Prio(n - 1)) }
+        }
+    }
+}
+
+priv fn details(s: State, mut v: ui.View<Msg>) {
+    let k = s.look
+    let .Some(r) = s.row() else { return }
+    rule(mut v, k, "r3")
+    v.col("details", ui.Box { w: .Fill, h: .Fixed { pt: 244.0 } }) { mut v =>
+        v.row("tabs", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 4.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            let tabs = [(Tab.General, "General"), (Tab.Files, "Files"), (Tab.Peers, "Peers"), (Tab.Trackers, "Trackers")]
+            for i in 0..tabs.len() {
+                let (t, label) = tabs[i]
+                let on = s.tab == t
+                v.col_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center, justify: .Center, gap: 5.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    v.text("t", label, ink(mut v, 14.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { k.text } else { k.dim }))
+                    v.rect("u", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 3.0 }, style: v.style(ui.Style { radius: 1.5, bg: if on { .Some(k.accent) } else { .None } }) })
+                }
+                v.on_click(.Open(t))
+            }
+        }
+        let d = s.snap.detail
+        if d.id != r.id { return }
+        match s.tab {
+            .General => general(s, r, mut v)
+            .Files => {
+                let rows: Vec<Vec<str>> = []
+                for f in d.files { rows.push([f.path.clone(), size_text(f.len), if f.len == 0 { "100%" } else { "${f.done * 100 / f.len}%" }, if f.prio == 0 { "Skip" } else if f.prio == 1 { "Normal" } else { "High" }]) }
+                grid(s, mut v, ["Name", "Size", "Done", "Priority (click to change)"], [0.0, 90.0, 70.0, 180.0], rows, .Some(.Files))
+            }
+            .Peers => {
+                let rows: Vec<Vec<str>> = []
+                for p in d.peers { rows.push([p.addr.clone(), p.client.clone(), "${(p.progress * 100.0).to_u64()}%", rate_text(p.down), rate_text(p.up), p.flags.clone()]) }
+                grid(s, mut v, ["Address", "Client", "Has", "Down", "Up", "Flags"], [0.0, 200.0, 60.0, 90.0, 90.0, 70.0], rows, .None)
+            }
+            .Trackers => {
+                let rows: Vec<Vec<str>> = []
+                for t in d.trackers { rows.push([t.url.clone(), t.status.clone(), "${t.seeds}", "${t.leeches}"]) }
+                grid(s, mut v, ["Tracker", "Status", "Seeds", "Peers"], [0.0, 180.0, 70.0, 70.0], rows, .None)
+            }
+        }
+    }
+}
+
+/// One settings card: what it is on the left, the control on the right.
+priv fn card(mut v: ui.View<Msg>, k: globin.look.Look, key: str, title: str, note: str, control: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(k.base), border: .Some(k.line), border_w: 1.0, radius: k.radius, pad: ui.Insets.xy(16.0, 0.0) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 64.0 }, gap: 16.0, align: .Center, style: st }) { mut v =>
+        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("a", title, ink(mut v, 14.0, ui.FACE_REGULAR, k.text))
+            if !note.is_empty() { v.text_box("b", note, .Fill, .Fixed { pt: 17.0 }, ink(mut v, 12.0, ui.FACE_REGULAR, k.dim)) }
+        }
+        control(mut v)
+    }
+}
+
+/// A dialog or settings button; `main` fills it with the accent colour.
+priv fn push(mut v: ui.View<Msg>, k: globin.look.Look, key: str, label: str, main: bool, msg: Msg) {
+    let bg = if main { k.accent } else { k.pick }
+    let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(ui.Color.mix_srgb(bg, k.base, 0.15)), border: .Some(if main { k.accent } else { k.line }), border_w: 1.0, radius: k.radius, pad: ui.Insets.xy(14.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: st }) { mut v => v.text("t", label, ink(mut v, 14.0, ui.FACE_REGULAR, if main { k.on_accent } else { k.text })) }
+    v.describe_click_label(label)
+    v.on_click(msg.clone())
+}
+
+/// The Windows 11 on/off switch, in the accent colour.
+priv fn toggle(mut v: ui.View<Msg>, k: globin.look.Look, label: str, on: bool, msg: Msg) {
+    let st = v.style(ui.Style { bg: if on { .Some(k.accent) } else { .None }, border: .Some(if on { k.accent } else { k.dim }), border_w: 1.0, radius: 10.0, pad: ui.Insets.xy(4.0, 0.0) })
+    v.row("switch", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 20.0 }, align: .Center, style: st }) { mut v =>
+        if on { v.space() }
+        v.rect("knob", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: v.style(ui.Style { radius: 6.0, bg: .Some(if on { k.on_accent } else { k.dim }) }) })
+    }
+    v.describe_switch(on)
+    v.describe_click_label(label)
+    v.on_click(msg.clone())
+}
+
+/// A text box. Its colour is left out while empty so that the hint is drawn dimmed.
+priv fn input(mut v: ui.View<Msg>, k: globin.look.Look, fill: ui.Color, w: ui.Sizing, empty: bool, over: bool) -> ui.FieldSpec {
+    let st = v.style(ui.Style { bg: .Some(fill), border: .Some(k.line), border_w: 1.0, radius: k.radius, pad: ui.Insets.xy(10.0, 6.0), color: if empty { .Some(k.dim) } else { .Some(k.text) }, font: ui.Font { size_pt: 14.0 }, overlay: over })
+    ui.FieldSpec { w, h: .Fixed { pt: 32.0 }, style: st }
+}
+
+priv fn num(n: u64) -> str { if n == 0 { "" } else { "$n" } }
+
+priv fn settings(s: State, mut v: ui.View<Msg>) {
+    let k = s.look
+    let p = s.prefs
+    let th = k.kit()
+    let small = ui.Sizing.Fixed { pt: 110.0 }
+    let wide = ui.Sizing.Fixed { pt: 280.0 }
+    v.scroll("settings", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.xy(28.0, 20.0) }) { mut v =>
+        let head = ink(mut v, 14.0, ui.FACE_SEMIBOLD, k.text)
+        v.text("title", "Settings", ink(mut v, 28.0, ui.FACE_SEMIBOLD, k.text))
+        if s.restart { v.text("restart", "Network changes apply the next time Globin starts.", ink(mut v, 13.0, ui.FACE_REGULAR, k.accent)) }
+        v.spacer("g0", .Fill, .Fixed { pt: 8.0 })
+        v.text("h1", "General", head)
+        card(mut v, k, "theme", "Appearance", "", { mut v =>
+            ui.kit.segments(mut v, "seg", ["System", "Light", "Dark"], match p.theme { .System => 0, .Light => 1, .Dark => 2 }, 260.0, th, { i => .Choose(.Theme(i)) })
+        })
+        card(mut v, k, "home", "Download folder", "New downloads go here", { mut v =>
+            let spec = input(mut v, k, k.layer, wide, p.dir.is_empty(), false)
+            v.field("f", "Folder", p.dir, spec, { move t => .Write(.Home, move t) })
+            push(mut v, k, "b", "Browse", false, .BrowseHome)
+        })
+        if !globin.desk.is_mac() {
+            card(mut v, k, "links", "Open torrent links", if s.choose { "Almost there: choose Globin in the Windows settings that just opened" } else { "Use Globin for magnet links and .torrent files" }, { mut v => toggle(mut v, k, "Open torrent links", s.links, .Choose(.Links)) })
+        }
+        v.spacer("g1", .Fill, .Fixed { pt: 8.0 })
+        v.text("h2", "Speed", head)
+        card(mut v, k, "down", "Download limit", "In KB/s. Leave empty for full speed", { mut v => let spec = input(mut v, k, k.layer, small, num(p.down).is_empty(), false)
+            v.field("f", "No limit", num(p.down), spec, { move t => .Write(.Down, move t) }) })
+        card(mut v, k, "up", "Upload limit", "In KB/s. Leave empty for full speed", { mut v => let spec = input(mut v, k, k.layer, small, num(p.up).is_empty(), false)
+            v.field("f", "No limit", num(p.up), spec, { move t => .Write(.Up, move t) }) })
+        card(mut v, k, "ratio", "Stop sharing", "Pause a finished torrent after uploading this many times its size", { mut v =>
+            ui.kit.segments(mut v, "seg", ["Never", "1x", "2x", "5x"], if p.ratio == 10 { 1 } else if p.ratio == 20 { 2 } else if p.ratio == 50 { 3 } else { 0 }, 260.0, th, { i => .Choose(.Ratio(i)) })
+        })
+        v.spacer("g2", .Fill, .Fixed { pt: 8.0 })
+        v.text("h3", "Watching", head)
+        card(mut v, k, "order", "Download in order", "New torrents fetch from the start, so you can watch sooner", { mut v => toggle(mut v, k, "Download in order", p.in_order, .Choose(.InOrder)) })
+        card(mut v, k, "player", "Video player", "Leave empty to use your default player", { mut v =>
+            let spec = input(mut v, k, k.layer, wide, p.player.is_empty(), false)
+            v.field("f", "System default", p.player, spec, { move t => .Write(.Player, move t) })
+            push(mut v, k, "b", "Browse", false, .BrowsePlayer)
+        })
+        v.spacer("g3", .Fill, .Fixed { pt: 8.0 })
+        v.text("h4", "Network", head)
+        card(mut v, k, "dht", "Find more peers", "Use the shared peer network (DHT) as well as trackers", { mut v => toggle(mut v, k, "Find more peers", p.dht, .Choose(.Dht)) })
+        card(mut v, k, "map", "Open the router port", "Ask your router to let other people connect to you", { mut v => toggle(mut v, k, "Open the router port", p.map_port, .Choose(.MapPort)) })
+        card(mut v, k, "enc", "Encrypted connections only", "Off: encrypt when a peer needs it. On: refuse everyone else", { mut v => toggle(mut v, k, "Encrypted connections only", p.encrypt, .Choose(.Encrypt)) })
+        card(mut v, k, "port", "Port", "Leave empty to pick a free one each time", { mut v => let spec = input(mut v, k, k.layer, small, num(p.port).is_empty(), false)
+            v.field("f", "Automatic", num(p.port), spec, { move t => .Write(.Port, move t) }) })
+    }
+}
+
+priv fn status(s: State, mut v: ui.View<Msg>) {
+    let k = s.look
+    rule(mut v, k, "r4")
+    v.row("status", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 20.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        let st = ink(mut v, 12.0, ui.FACE_REGULAR, k.dim)
+        v.text("n", if s.snap.rows.len() == 1 { "1 torrent" } else { "${s.snap.rows.len()} torrents" }, st)
+        v.text("d", "DHT: ${s.snap.dht_nodes} nodes", st)
+        v.text("p", if s.snap.mapped.is_empty() { "Port ${s.snap.port}" } else { "Port ${s.snap.port}, opened by ${s.snap.mapped}" }, st)
+        v.space()
+        v.text("m", s.error, ink(mut v, 12.0, ui.FACE_REGULAR, k.bad))
+        v.text("down", "Down ${size_text(s.snap.down)}/s", ink(mut v, 12.0, ui.FACE_REGULAR, k.text))
+        v.text("up", "Up ${size_text(s.snap.up)}/s", ink(mut v, 12.0, ui.FACE_REGULAR, k.text))
+    }
+}
+
+priv fn add_dialog(s: State, mut v: ui.View<Msg>) {
+    let k = s.look
+    ui.kit.dialog(mut v, "adding", s.adding, "Add torrent", k.kit(), .CloseAdd) { mut v =>
+        let label = ink(mut v, 13.0, ui.FACE_REGULAR, k.dim)
+        v.text("l1", "Magnet link or .torrent file", label)
+        v.row("r1", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            let spec = input(mut v, k, k.base, .Fill, s.link.is_empty(), true)
+            v.field("link", "magnet:?xt=urn:btih:…", s.link, spec, { move t => .Link(move t) })
+            push(mut v, k, "browse", "Browse", false, .Browse)
+        }
+        v.text("l2", "Save to", label)
+        v.row("r2", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            let spec = input(mut v, k, k.base, .Fill, s.dir.is_empty(), true)
+            v.field("dir", "Folder", s.dir, spec, { move t => .Dir(move t) })
+            push(mut v, k, "browse", "Browse", false, .BrowseDir)
+        }
+        if !s.error.is_empty() { v.text("err", s.error, ink(mut v, 13.0, ui.FACE_REGULAR, k.bad)) }
+        v.row("r3", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            v.space()
+            push(mut v, k, "cancel", "Cancel", false, .CloseAdd)
+            push(mut v, k, "ok", "Download", true, .Confirm)
+        }
+    }
+    ui.kit.dialog(mut v, "removing", s.removing, "Remove this torrent?", k.kit(), .CloseRemove) { mut v =>
+        let name = if s.row() is .Some(r) { r.name.clone() } else { "" }
+        v.text_box("t", name, .Fill, .Hug, ink(mut v, 14.0, ui.FACE_REGULAR, k.dim))
+        v.row("r", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.space()
+            push(mut v, k, "c", "Cancel", false, .CloseRemove)
+            push(mut v, k, "f", "Remove and delete files", false, .Do(.RemoveFiles))
+            push(mut v, k, "k", "Remove", true, .Do(.Remove))
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let k = s.look
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(k.base) }) }) { mut v =>
+        v.col("page", ui.Box.fill()) { mut v =>
+            if s.page == Page.Torrents { toolbar(s, mut v) } else { v.spacer("top", .Fill, .Fixed { pt: 48.0 }) }
+            v.row("body", ui.Box.fill()) { mut v =>
+                sidebar(s, mut v)
+                v.col("main", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(k.layer), border: .Some(k.line), border_w: 1.0, radii: .Some(ui.CornerRadii { tl: 8.0, tr: 0.0, br: 0.0, bl: 0.0 }) }) }) { mut v =>
+                    if s.page == Page.Settings { settings(s, mut v) } else {
+                        header(s, mut v)
+                        rule(mut v, k, "r2")
+                        table(s, mut v)
+                        details(s, mut v)
+                    }
+                }
+            }
+            status(s, mut v)
+        }
+        add_dialog(s, mut v)
+    }
+}
+
+/// With "Download in order" on, the next torrent that is new since the last look and not yet in
+/// order. Torrents present at start keep whatever they had.
+pub fn State.in_order_done(mut s: State, on: bool) -> Option<u64> {
+    let newest = s.newest
+    let found: Option<u64> = .None
+    for r in s.snap.rows {
+        if r.id > s.newest {
+            newest = std.num.max(newest, r.id)
+            if on && s.ticks > 2 && !r.sequential { found = .Some(r.id) }
+        }
+    }
+    s.newest = newest
+    found
+}

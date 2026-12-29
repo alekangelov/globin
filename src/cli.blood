@@ -1,0 +1,138 @@
+/// Command-line Globin: download, seed or stream without a window.
+namespace globin.cli
+
+priv struct Args {
+    priv source: str = ""
+    priv dir: str = "."
+    priv state: str = ""
+    priv peers: Vec<str> = []
+    priv port: u16 = 0
+    priv seed: bool = false
+    priv stream: bool = false
+    priv local: bool = false
+    priv dht: bool = true
+    priv map: bool = true
+    priv encrypt: bool = false
+    priv ratio: u64 = 0
+    /// Fetch only files whose path contains one of these.
+    priv only: Vec<str> = []
+    priv utp: bool = false
+    priv tcp: bool = false
+    priv down: u64 = 0
+    priv up: u64 = 0
+    priv bad: str = ""
+}
+
+priv const HELP: str = "Usage: globin-cli SOURCE [options]\n\nSOURCE is a .torrent file or a magnet link.\n\n  --dir PATH      Save here (default: current folder)\n  --state PATH    Keep progress here (default: PATH/.globin)\n  --port N        Listen on this port\n  --seed          Keep uploading when finished\n  --stream        Print a streaming address for each video or audio file\n  --peer IP:PORT  Connect to this peer (repeatable)\n  --down KIB      Limit download speed, in KiB/s\n  --up KIB        Limit upload speed, in KiB/s\n  --only TEXT     Fetch only files whose path contains TEXT (repeatable)\n  --ratio N       Stop sharing after uploading N times the size\n  --encrypt       Refuse connections that are not encrypted\n  --utp           Call peers over uTP first\n  --no-utp        Do not use uTP\n  --no-dht        Do not use the DHT\n  --no-map        Do not ask the router to open the port\n  --local         Allow trackers and peers on private addresses\n"
+
+priv fn number(s: str) -> u64 { (try std.num.parse_u64(s)).ok() ?? 0 }
+
+priv fn read_args(v: Vec<str>) -> Args {
+    let a = Args {}
+    let i: u64 = 0
+    while i < v.len() {
+        let k = v[i]
+        i += 1
+        if k == "--seed" { a.seed = true; continue }
+        if k == "--stream" { a.stream = true; continue }
+        if k == "--local" { a.local = true; continue }
+        if k == "--encrypt" { a.encrypt = true; continue }
+        if k == "--utp" { a.utp = true; continue }
+        if k == "--no-utp" { a.tcp = true; continue }
+        if k == "--no-dht" { a.dht = false; continue }
+        if k == "--no-map" { a.map = false; continue }
+        if !k.starts_with("--") { a.source = k.clone(); continue }
+        if i >= v.len() { a.bad = k.clone(); return a }
+        let x = v[i]
+        i += 1
+        if k == "--dir" { a.dir = x.clone() }
+        else if k == "--state" { a.state = x.clone() }
+        else if k == "--peer" { a.peers.push(x.clone()) }
+        else if k == "--port" { a.port = std.num.min<u64>(number(x), 65535).to_u16() }
+        else if k == "--down" { a.down = number(x) * 1024 }
+        else if k == "--up" { a.up = number(x) * 1024 }
+        else if k == "--ratio" { a.ratio = number(x) * 10 }
+        else if k == "--only" { a.only.push(x.clone()) }
+        else { a.bad = k.clone(); return a }
+    }
+    a
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    provide { std.os.Libc, globin.win.Kernel } { go() }
+}
+
+priv fn go() -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, globin.win.Kernel } {
+    let a = read_args(std.os.args())
+    if !a.bad.is_empty() { say("Unknown or incomplete option: ${a.bad}\n\n$HELP"); return 2 }
+    if a.source.is_empty() { say(HELP); return 2 }
+    let state = if a.state.is_empty() { std.path.join(a.dir, ".globin") } else { a.state.clone() }
+    let magnet = a.source.starts_with("magnet:")
+    let data: Vec<u8> = []
+    if !magnet {
+        let .Some(d) = (try std.sys.Fs.read(a.source)).ok() else { say("Cannot read ${a.source}"); return 1 }
+        data = d
+    }
+    let .Ok(app) = move (try globin.app.start(globin.app.Options { port: a.port, state_dir: state, down_limit: a.down, up_limit: a.up, dht: a.dht, map_port: a.map, local: a.local, encrypt: a.encrypt, utp: !a.tcp, utp_first: a.utp, ratio: a.ratio })) else {
+        say("Could not start")
+        return 1
+    }
+    if magnet { app.handle.cmd(.AddMagnet { link: a.source.clone(), dir: a.dir.clone(), paused: false }) }
+    else { app.handle.cmd(.AddFile { data: move data, dir: a.dir.clone(), paused: false }) }
+    let t0 = std.sys.Clock.now()
+    let last: u64 = 0
+    let sent = false
+    let told = false
+    let picked = false
+    let open = false
+    let done = false
+    let seq: u64 = 0
+    let code: u8 = 0
+    loop {
+        std.sys.Clock.sleep(std.time.millis(20))
+        let s = app.read()
+        if s.notice_seq != seq { seq = s.notice_seq; say(s.notice) }
+        if s.rows.len() == 0 {
+            if s.notice_seq > 0 { code = 1; break }
+            continue
+        }
+        let r = s.rows[0]
+        if !sent {
+            sent = true
+            for p in a.peers {
+                if (try std.sys.SocketAddr.parse(p)).ok() is .Some(addr) { app.handle.cmd(.AddPeer { id: r.id, addr }) }
+                else { say("Bad peer address: $p") }
+            }
+            app.handle.cmd(.Select { id: r.id })
+            say("Listening on port ${s.port}")
+        }
+        if a.stream && !told && s.detail.files.len() > 0 {
+            told = true
+            for f in s.detail.files {
+                if globin.stream.playable(f.path) { say("Stream ${globin.stream.url_for(app.stream_port, app.token, r.hash, f.index, f.path)}") }
+            }
+        }
+        if a.only.len() > 0 && !picked && s.detail.files.len() > 0 {
+            picked = true
+            for f in s.detail.files { if !a.only.any({ x => f.path.contains(x) }) { app.handle.cmd(.FilePrio { id: r.id, file: f.index, prio: 0 }) } }
+        }
+        let now = std.sys.Clock.now()
+        if now > last + 1_000_000_000 {
+            last = now
+            let pct = if r.wanted == 0 { 0 } else { r.done * 100 / r.wanted }
+            say("${r.phase} $pct% down ${r.down / 1024} KiB/s up ${r.up / 1024} KiB/s peers ${r.peers} dht ${s.dht_nodes}")
+        }
+        if r.phase == globin.bus.Phase.Failed { code = 1; break }
+        if r.phase == globin.bus.Phase.Paused { say("Shared enough: uploaded ${r.uploaded} of ${r.total} bytes"); break }
+        if !s.mapped.is_empty() && !open { open = true; say("Port opened with ${s.mapped}") }
+        if r.phase == globin.bus.Phase.Seeding && !done {
+            done = true
+            say("Complete in ${(now - t0) / 1_000_000} ms")
+            if !a.seed && !a.stream { break }
+        }
+    }
+    app.finish(code)
+    code
+}

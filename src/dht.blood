@@ -1,0 +1,409 @@
+/// Mainline DHT (BEP 5) over IPv4 as a pure state machine: packets and time go in, packets and
+/// found peers come out. The engine owns the socket.
+namespace globin.dht
+
+priv const K: u64 = 8
+priv const ALPHA: u64 = 4
+priv const QUERY_TIMEOUT_NS: u64 = 3_000_000_000
+priv const SECOND: u64 = 1_000_000_000
+priv const MAX_STORED_HASHES: u64 = 500
+priv const MAX_STORED_PEERS: u64 = 100
+
+
+pub struct Out { pub to: std.sys.SocketAddr, pub data: std.bytes.Bytes }
+
+@derive(Copy)
+pub struct Node {
+    pub id: globin.meta.Hash20
+    pub addr: std.sys.SocketAddr
+    pub seen_ns: u64 = 0
+    pub fails: u32 = 0
+}
+
+@derive(Copy, Eq)
+priv enum CandState { New, Asked, Answered, Dead }
+
+@derive(Copy)
+priv struct Cand { priv id: globin.meta.Hash20, priv addr: std.sys.SocketAddr, priv state: CandState }
+
+priv struct Search {
+    priv target: globin.meta.Hash20
+    /// Closest first.
+    priv cands: Vec<Cand>
+    /// 0 when this is only a table refresh.
+    priv port: u16
+    priv peers: bool
+    priv started_ns: u64
+    priv tokens: Vec<Token> = []
+}
+
+priv struct Token { priv id: globin.meta.Hash20, priv addr: std.sys.SocketAddr, priv token: Vec<u8> }
+
+@derive(Copy)
+priv struct Query {
+    priv tx: u16
+    priv to: std.sys.SocketAddr
+    priv at_ns: u64
+    /// The search's target, or our own id for pings.
+    priv target: globin.meta.Hash20
+}
+
+priv struct Stored { priv hash: globin.meta.Hash20, priv peers: Vec<(std.sys.SocketAddr, u64)> }
+
+pub struct Dht {
+    pub id: globin.meta.Hash20
+    pub nodes: Vec<Node> = []
+    priv searches: Vec<Search> = []
+    priv queries: Vec<Query> = []
+    priv next_tx: u16 = 1
+    priv secret: u64
+    priv stored: Vec<Stored> = []
+    priv refresh_ns: u64 = 0
+    priv ping_ns: u64 = 0
+}
+
+pub struct Found { pub hash: globin.meta.Hash20, pub peers: Vec<std.sys.SocketAddr> }
+
+pub fn Dht.new(id: globin.meta.Hash20, secret: u64) -> Dht { Dht { id, secret } }
+
+/// Compares distances to `t`: whether `a` is strictly closer than `b`.
+pub fn closer(t: globin.meta.Hash20, a: globin.meta.Hash20, b: globin.meta.Hash20) -> bool {
+    for i in 0..20u64 {
+        let x = a.b[i] ^ t.b[i]
+        let y = b.b[i] ^ t.b[i]
+        if x != y { return x < y }
+    }
+    false
+}
+
+/// How many leading bits `a` and `b` share: the routing bucket.
+pub fn bucket(a: globin.meta.Hash20, b: globin.meta.Hash20) -> u64 {
+    for i in 0..20u64 {
+        let x = a.b[i] ^ b.b[i]
+        if x != 0 {
+            let n: u64 = 0
+            while (x & 128) == 0 { x = x << 1; n += 1 }
+            return i * 8 + n
+        }
+    }
+    160
+}
+
+priv fn Dht.saw(mut d: Dht, id: globin.meta.Hash20, addr: std.sys.SocketAddr, now: u64) {
+    if id == d.id { return }
+    let bk = bucket(d.id, id)
+    let same: u64 = 0
+    let worst: Option<u64> = .None
+    for i in 0..d.nodes.len() {
+        let n = d.nodes[i]
+        if n.id == id {
+            // An id keeps its first address while that still answers, so it cannot be hijacked.
+            if n.addr == addr { d.nodes[i].seen_ns = now; d.nodes[i].fails = 0 }
+            else if n.fails > 1 { d.nodes[i].addr = addr; d.nodes[i].fails = 0; d.nodes[i].seen_ns = now }
+            return
+        }
+        if n.addr == addr { d.nodes[i].id = id; d.nodes[i].seen_ns = now; d.nodes[i].fails = 0; return }
+        if bucket(d.id, n.id) == bk {
+            same += 1
+            if n.fails > 1 { worst = .Some(i) }
+        }
+    }
+    let node = Node { id, addr, seen_ns: now }
+    // Far buckets cover most of the network, so they hold more.
+    let cap: u64 = if bk < 4 { K * 4 } else { K }
+    if same < cap { d.nodes.push(node) }
+    else if worst is .Some(i) { d.nodes[i] = node }
+}
+
+priv fn Dht.closest(d: Dht, t: globin.meta.Hash20, max: u64) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for n in d.nodes {
+        if n.fails > 2 { continue }
+        let at = out.len()
+        while at > 0 && closer(t, n.id, out[at - 1].id) { at -= 1 }
+        if at < max {
+            let _ = try out.insert(at, n)
+            out.truncate(max)
+        }
+    }
+    out
+}
+
+priv fn Dht.query(mut d: Dht, to: std.sys.SocketAddr, target: globin.meta.Hash20, kind: str, args: [u8], now: u64, mut out: Vec<Out>) {
+    let tx = d.next_tx
+    d.next_tx = d.next_tx.wrapping_add(1)
+    d.queries.push(Query { tx, to, at_ns: now, target })
+    let b = std.bytes.Bytes.with_capacity(160)
+    b.push_str("d1:ad2:id20:")
+    b.push_bytes(d.id.b)
+    b.push_bytes(args)
+    b.push_str("e1:q")
+    globin.bencode.put_str(mut b, kind)
+    b.push_str("1:t2:")
+    b.push_u16_be(tx)
+    b.push_str("1:y1:qe")
+    out.push(Out { to, data: move b })
+}
+
+/// Pings well-known nodes to join the network.
+pub fn Dht.bootstrap(mut d: Dht, addrs: Vec<std.sys.SocketAddr>, now: u64, mut out: Vec<Out>) {
+    let a = std.bytes.Bytes.new()
+    a.push_str("6:target20:")
+    a.push_bytes(d.id.b)
+    for x in addrs { if x is .V4 { .. } { d.query(x, d.id, "find_node", a.view_of(), now, mut out) } }
+}
+
+/// Looks for peers of `hash`, announcing ourselves on `port` at the end (0 to stay silent).
+pub fn Dht.search(mut d: Dht, hash: globin.meta.Hash20, port: u16, now: u64) {
+    d.start(hash, port, true, now)
+}
+
+priv fn Dht.start(mut d: Dht, target: globin.meta.Hash20, port: u16, peers: bool, now: u64) {
+    for s in d.searches { if s.target == target { return } }
+    let cands: Vec<Cand> = []
+    for n in d.closest(target, 24) { cands.push(Cand { id: n.id, addr: n.addr, state: .New }) }
+    if cands.len() == 0 { return }
+    d.searches.push(Search { target, cands, port, peers, started_ns: now })
+}
+
+priv fn Search.offer(mut s: Search, id: globin.meta.Hash20, addr: std.sys.SocketAddr) {
+    for c in s.cands { if c.id == id || c.addr == addr { return } }
+    let at = s.cands.len()
+    while at > 0 && closer(s.target, id, s.cands[at - 1].id) { at -= 1 }
+    if at < 64 {
+        let _ = try s.cands.insert(at, Cand { id, addr, state: .New })
+        s.cands.truncate(64)
+    }
+}
+
+priv fn Search.mark(mut s: Search, addr: std.sys.SocketAddr, st: CandState) {
+    for i in 0..s.cands.len() { if s.cands[i].addr == addr { s.cands[i].state = st } }
+}
+
+/// Runs timeouts, lookups and table upkeep. Call a few times a second.
+pub fn Dht.tick(mut d: Dht, now: u64, mut out: Vec<Out>) {
+    let i: u64 = 0
+    while i < d.queries.len() {
+        let q = d.queries[i]
+        if now > q.at_ns + QUERY_TIMEOUT_NS {
+            let _ = try d.queries.swap_remove(i)
+            for k in 0..d.nodes.len() { if d.nodes[k].addr == q.to { d.nodes[k].fails += 1 } }
+            for k in 0..d.searches.len() { if d.searches[k].target == q.target { d.searches[k].mark(q.to, .Dead) } }
+        } else { i += 1 }
+    }
+    let k: u64 = 0
+    while k < d.searches.len() {
+        if d.advance(k, now, mut out) { k += 1 } else { let _ = try d.searches.swap_remove(k) }
+    }
+    if now > d.ping_ns + 10 * SECOND {
+        d.ping_ns = now
+        d.nodes.retain({ n => n.fails < 5 })
+        // Re-check the longest-silent node.
+        let oldest: Option<Node> = .None
+        for n in d.nodes {
+            if now < n.seen_ns + 600 * SECOND { continue }
+            if oldest is .Some(o) { if n.seen_ns < o.seen_ns { oldest = .Some(n) } } else { oldest = .Some(n) }
+        }
+        if oldest is .Some(n) { d.query(n.addr, d.id, "ping", std.bytes.Bytes.new().view_of(), now, mut out) }
+    }
+    let every: u64 = if d.nodes.len() < 40 { 15 } else { 600 }
+    if d.nodes.len() > 0 && now > d.refresh_ns + every * SECOND {
+        d.refresh_ns = now
+        // Alternate between our own neighbourhood and a random one.
+        let t = d.id
+        if (now / 1000) % 2 == 0 {
+            let r = globin.meta.sha1(std.bytes.of_str("$now ${d.secret}").view_of())
+            t = r
+        }
+        d.start(t, 0, false, now)
+    }
+}
+
+/// Moves one search forward. Returns false when it is done.
+priv fn Dht.advance(mut d: Dht, k: u64, now: u64, mut out: Vec<Out>) -> bool {
+    let target = d.searches[k].target
+    let inflight: u64 = 0
+    let answered: u64 = 0
+    let next: Vec<std.sys.SocketAddr> = []
+    for c in d.searches[k].cands {
+        if c.state == CandState.Asked { inflight += 1 }
+        if c.state == CandState.Answered { answered += 1 }
+        if answered >= K { break }
+        if c.state == CandState.New && inflight < ALPHA { next.push(c.addr); inflight += 1 }
+    }
+    if (inflight == 0 && next.len() == 0) || now > d.searches[k].started_ns + 40 * SECOND {
+        d.finish(k, now, mut out)
+        return false
+    }
+    let want_peers = d.searches[k].peers
+    let a = std.bytes.Bytes.new()
+    a.push_str(if want_peers { "9:info_hash20:" } else { "6:target20:" })
+    a.push_bytes(target.b)
+    for to in next {
+        d.searches[k].mark(to, .Asked)
+        d.query(to, target, if want_peers { "get_peers" } else { "find_node" }, a.view_of(), now, mut out)
+    }
+    true
+}
+
+priv fn Dht.finish(mut d: Dht, k: u64, now: u64, mut out: Vec<Out>) {
+    if d.searches[k].port == 0 { return }
+    let target = d.searches[k].target
+    let port = d.searches[k].port
+    let toks = std.mem.take(mut d.searches[k].tokens)
+    toks.sort_by({ a, b => if closer(target, a.id, b.id) { std.Ordering.Less } else { std.Ordering.Greater } })
+    toks.truncate(K)
+    for t in toks {
+        let a = std.bytes.Bytes.new()
+        a.push_str("12:implied_porti0e9:info_hash20:")
+        a.push_bytes(target.b)
+        a.push_str("4:port")
+        globin.bencode.put_int(mut a, port.to_i64())
+        a.push_str("5:token")
+        globin.bencode.put_bytes(mut a, t.token.view_of())
+        d.query(t.addr, d.id, "announce_peer", a.view_of(), now, mut out)
+    }
+}
+
+priv fn Dht.token_for(d: Dht, addr: std.sys.SocketAddr, epoch: u64) -> globin.meta.Hash20 {
+    let ip = match addr { .V4 { ip, .. } => ip.text(), .V6 { ip, .. } => ip.text() }
+    globin.meta.sha1(std.bytes.of_str("$ip ${d.secret} $epoch").view_of())
+}
+
+priv fn hash_field(v: globin.bencode.Value, key: str) -> Option<globin.meta.Hash20> {
+    let b = v.bytes(key)?
+    if b.len() != 20 { return .None }
+    .Some(globin.meta.Hash20.from(b.view_of()))
+}
+
+/// Handles one datagram. Peers found for running searches go to `found`.
+pub fn Dht.on_packet(mut d: Dht, from: std.sys.SocketAddr, data: [u8], now: u64, mut out: Vec<Out>, mut found: Vec<Found>) {
+    let v = globin.bencode.parse(data) ?? return
+    let tx = v.bytes("t") ?? return
+    let kind = v.text("y") ?? return
+    if kind == "q" {
+        d.on_query(from, v, tx, now, mut out)
+        return
+    }
+    if tx.len() != 2 { return }
+    let id = be16v(tx)
+    let hit = d.queries.find_index({ q => q.tx == id && q.to == from }) ?? return
+    let q = d.queries[hit]
+    let _ = try d.queries.swap_remove(hit)
+    let r = v.field("r") ?? return
+    let node_id = hash_field(r, "id") ?? return
+    d.saw(node_id, from, now)
+    let nodes = r.bytes("nodes") ?? []
+    for k in 0..d.searches.len() {
+        if d.searches[k].target != q.target { continue }
+        d.searches[k].mark(from, .Answered)
+        if r.bytes("token") is .Some(t) {
+            if t.len() < 256 && d.searches[k].tokens.len() < 200 { d.searches[k].tokens.push(Token { id: node_id, addr: from, token: move t }) }
+        }
+        let at: u64 = 0
+        while at + 26 <= nodes.len() {
+            let a = globin.wire.compact4(nodes.view_of(), at + 20)
+            if globin.wire.dialable(a) || globin.wire.port_of(from) != 0 && is_local(from) {
+                d.searches[k].offer(globin.meta.Hash20.from(nodes.view_of()[at..at + 20]), a)
+            }
+            at += 26
+        }
+    }
+    // Bootstrap replies arrive with no search running: ask the nodes they name.
+    if d.nodes.len() < 40 {
+        let at: u64 = 0
+        let ping = std.bytes.Bytes.new()
+        while at + 26 <= nodes.len() && d.queries.len() < 60 {
+            let a = globin.wire.compact4(nodes.view_of(), at + 20)
+            if globin.wire.dialable(a) && !d.nodes.any({ n => n.addr == a }) && !d.queries.any({ x => x.to == a }) {
+                d.query(a, d.id, "ping", ping.view_of(), now, mut out)
+            }
+            at += 26
+        }
+    }
+    if r.field("values") is .Some(vals) {
+        if vals is .List(items) {
+            let peers: Vec<std.sys.SocketAddr> = []
+            for i in 0..items.len() {
+                if items[i] is .Str(s) { if s.len() == 6 { peers.push(globin.wire.compact4(s.view_of(), 0)) } }
+            }
+            if peers.len() > 0 { found.push(Found { hash: q.target, peers: move peers }) }
+        }
+    }
+}
+
+priv fn is_local(a: std.sys.SocketAddr) -> bool {
+    match a { .V4 { ip, .. } => ip.octets()[0] == 127, .V6 { .. } => false }
+}
+
+priv fn be16v(v: Vec<u8>) -> u16 { (v[0].to_u16() << 8) | v[1].to_u16() }
+
+priv fn Dht.on_query(mut d: Dht, from: std.sys.SocketAddr, v: globin.bencode.Value, tx: Vec<u8>, now: u64, mut out: Vec<Out>) {
+    if tx.len() > 32 { return }
+    let q = v.text("q") ?? return
+    let a = v.field("a") ?? return
+    let id = hash_field(a, "id") ?? return
+    let epoch = now / (300 * SECOND)
+    // Reply fields must stay in key order: id, nodes, token, values.
+    let r = std.bytes.Bytes.new()
+    r.push_str("d2:id20:")
+    r.push_bytes(d.id.b)
+    if q == "find_node" || q == "get_peers" {
+        let t = hash_field(a, if q == "find_node" { "target" } else { "info_hash" }) ?? return
+        let c = std.bytes.Bytes.new()
+        for n in d.closest(t, K) { c.push_bytes(n.id.b); let _ = globin.wire.push_compact4(mut c, n.addr) }
+        r.push_str("5:nodes")
+        globin.bencode.put_bytes(mut r, c.view_of())
+        if q == "get_peers" {
+            r.push_str("5:token20:")
+            r.push_bytes(d.token_for(from, epoch).b)
+            for s in d.stored {
+                if s.hash != t || s.peers.len() == 0 { continue }
+                r.push_str("6:valuesl")
+                for i in 0..std.num.min<u64>(s.peers.len(), 50) { r.push_str("6:"); let _ = globin.wire.push_compact4(mut r, s.peers[i].0) }
+                r.push_str("e")
+            }
+        }
+    } else if q == "announce_peer" {
+        let t = hash_field(a, "info_hash") ?? return
+        let tok = hash_field(a, "token") ?? return
+        if tok != d.token_for(from, epoch) && (epoch == 0 || tok != d.token_for(from, epoch - 1)) { return }
+        let port = a.uint("port") ?? 0
+        if a.uint("implied_port") == Option.Some(1) { port = globin.wire.port_of(from).to_u64() }
+        if port == 0 || port > 65535 { return }
+        d.remember(t, with_port(from, port.to_u16()), now)
+    } else if q != "ping" { return }
+    r.push_str("e")
+    d.saw(id, from, now)
+    let b = std.bytes.Bytes.new()
+    b.push_str("d1:r")
+    b.push_bytes(r.view_of())
+    b.push_str("1:t")
+    globin.bencode.put_bytes(mut b, tx.view_of())
+    b.push_str("1:y1:re")
+    out.push(Out { to: from, data: move b })
+}
+
+priv fn with_port(a: std.sys.SocketAddr, port: u16) -> std.sys.SocketAddr {
+    match a { .V4 { ip, .. } => std.sys.SocketAddr.v4(ip, port), .V6 { ip, .. } => std.sys.SocketAddr.v6(ip, port) }
+}
+
+priv fn Dht.remember(mut d: Dht, hash: globin.meta.Hash20, addr: std.sys.SocketAddr, now: u64) {
+    for i in 0..d.stored.len() {
+        if d.stored[i].hash != hash { continue }
+        d.stored[i].peers.retain({ p => p.0 != addr && now < p.1 + 1800 * SECOND })
+        if d.stored[i].peers.len() < MAX_STORED_PEERS { d.stored[i].peers.push((addr, now)) }
+        return
+    }
+    if d.stored.len() >= MAX_STORED_HASHES { let _ = try d.stored.swap_remove(now % MAX_STORED_HASHES) }
+    d.stored.push(Stored { hash, peers: [(addr, now)] })
+}
+
+pub fn Dht.searching(d: Dht, hash: globin.meta.Hash20) -> bool { d.searches.any({ s => s.target == hash }) }
+
+/// Good nodes in compact form, to rejoin quickly next time.
+pub fn Dht.save(d: Dht) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for n in d.nodes { if n.fails == 0 && b.len() < 26 * 200 { b.push_bytes(n.id.b); let _ = globin.wire.push_compact4(mut b, n.addr) } }
+    b
+}

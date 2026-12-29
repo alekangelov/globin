@@ -1,0 +1,50 @@
+/// A fixed-size bit set in BitTorrent wire order (bit 0 is the high bit of byte 0).
+namespace globin.bits
+
+pub struct Bits {
+    pub n: u64
+    pub raw: std.bytes.Bytes
+    pub count: u64 = 0
+}
+
+pub fn Bits.new(n: u64) -> Bits { Bits { n, raw: std.bytes.Bytes.zeroed((n + 7) / 8) } }
+
+pub fn Bits.full(n: u64) -> Bits {
+    let b = Bits.new(n)
+    for i in 0..n { b.set(i, true) }
+    b
+}
+
+@inline
+pub fn Bits.get(b: Bits, i: u64) -> bool {
+    i < b.n && ((b.raw.byte(i / 8) >> (7 - i % 8).to_u8()) & 1) == 1
+}
+
+pub fn Bits.set(mut b: Bits, i: u64, on: bool) {
+    if i >= b.n || b.get(i) == on { return }
+    let mask: u8 = 128 >> (i % 8).to_u8()
+    let old = b.raw.byte(i / 8)
+    if on {
+        b.raw.set(i / 8, old | mask)
+        b.count += 1
+    } else {
+        b.raw.set(i / 8, old ^ mask)
+        b.count -= 1
+    }
+}
+
+/// Reads a wire bitfield. `None` when its length is wrong or spare bits are set.
+pub fn Bits.from_wire(n: u64, d: [u8]) -> Option<Bits> {
+    if d.len() != (n + 7) / 8 { return .None }
+    let b = Bits.new(n)
+    for i in 0..n {
+        if ((d[i / 8] >> (7 - i % 8).to_u8()) & 1) == 1 { b.set(i, true) }
+    }
+    if n % 8 != 0 {
+        let spare: u8 = 255 >> (n % 8).to_u8()
+        if (d[d.len() - 1] & spare) != 0 { return .None }
+    }
+    .Some(move b)
+}
+
+pub fn Bits.is_full(b: Bits) -> bool { b.count == b.n }

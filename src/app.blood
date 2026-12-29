@@ -1,0 +1,176 @@
+/// Starts and stops the whole machine: engine, disk workers, helpers and stream server.
+namespace globin.app
+
+pub struct Options {
+    pub port: u16 = 0
+    pub state_dir: str
+    pub down_limit: u64 = 0
+    pub up_limit: u64 = 0
+    pub dht: bool = true
+    pub map_port: bool = true
+    /// Allow loopback and private addresses from trackers and peers.
+    pub local: bool = false
+    pub encrypt: bool = false
+    pub utp: bool = true
+    pub utp_first: bool = false
+    pub ratio: u64 = 0
+}
+
+pub linear struct App {
+    pub handle: globin.bus.Handle
+    pub snap: Shared<Mutex<globin.bus.Snap>>
+    pub shelf: Shared<Mutex<globin.bus.Shelf>>
+    pub token: str
+    pub stream_port: u16
+    priv stop: Shared<Mutex<bool>>
+    priv threads: Vec<std.sys.Thread<()>>
+    priv server: Vec<std.sys.Thread<()>>
+}
+
+pub enum StartError { Port, System }
+
+priv const DISKS: u64 = 6
+priv const HELPERS: u64 = 12
+
+priv fn listen_on(want: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    (try std.sys.Net.listen(std.sys.SocketAddr.unspecified(want), std.sys.ListenOptions { backlog: 256 })).ok()
+}
+
+/// The engine thread's body: owns the sockets and shuts the workers down on its way out.
+priv fn engine_main(move e: globin.engine.Engine, move inbox: std.sync.Channel<globin.bus.Event>) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    globin.engine.run(mut e, inbox)
+    e.shut_down()
+    std.sync.Channel.release(move inbox)
+}
+
+pub fn start(o: Options) -> App
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.TlsRoots, std.sys.Dns, globin.win.Kernel }
+    fails { StartError } {
+    let _ = try std.sys.Fs.make_dir_all(o.state_dir)
+    let .Ok(noise) = (try std.sys.Random.bytes(64)) else { fail .System }
+    let .Ok(poller) = move (try std.sys.Poll.open()) else { fail .System }
+    let .Ok(waker) = move (try poller.waker(std.sys.Token { raw: 0x4000_0000_0000_0003 })) else { let _ = try std.sys.Poll.close(mut poller); fail .System }
+    // The wanted port, else any free one.
+    let first = listen_on(o.port)
+    let listener = if move first is .Some(l) { Option.Some(move l) } else { listen_on(0) }
+    let port: u16 = if listener is .Some(l) { (try std.sys.Net.local_port(l)).ok() ?? 0 } else { 0 }
+    let udp = (try std.sys.bind_udp(std.sys.SocketAddr.unspecified(port))).ok()
+    if listener is .Some(l) {
+        let _ = try std.sys.Net.set_nonblocking(l, true)
+        let _ = try std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(l), std.sys.Token { raw: globin.engine.LISTEN_TOKEN }, std.sys.Interest.of(.Readable))
+    }
+    if udp is .Some(u) {
+        let _ = try std.sys.Net.set_nonblocking(u, true)
+        // The default holds only a few dozen packets, which one burst of uTP overruns.
+        let _ = try std.os.set_option(u, std.os.SOL_SOCKET, std.os.SO_RCVBUF, 4_194_304)
+        let _ = try std.os.set_option(u, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 1_048_576)
+        let _ = try std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(u), std.sys.Token { raw: globin.engine.UDP_TOKEN }, std.sys.Interest.of(.Readable))
+    }
+
+    let inbox = std.sync.Channel.new<globin.bus.Event>(0)
+    let handle = globin.bus.Handle.new(inbox.sink(), move waker)
+    let snap = Shared.new_mutex(globin.bus.Snap {})
+    let shelf = Shared.new_mutex(globin.bus.Shelf {})
+    let stop = Shared.new_mutex(false)
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    let server = Vec.new_linear<std.sys.Thread<()>>()
+
+    let disks = Vec.new_linear<std.sync.Sink<globin.disk.Job>>()
+    for _ in 0..DISKS {
+        let ch = std.sync.Channel.new<globin.disk.Job>(0)
+        disks.push_linear(ch.sink())
+        match move std.sys.Thread.spawn((move ch, handle.share()), { move a =>
+            let (c, h) = move a
+            globin.disk.worker(move c, move h)
+        }) {
+            .Ok(t) => threads.push_linear(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let (c, h) = move arg
+                std.sync.Channel.release(move c)
+                h.release()
+            }
+        }
+    }
+    let chores = Vec.new_linear<std.sync.Sink<globin.bus.Chore>>()
+    for _ in 0..HELPERS {
+        let ch = std.sync.Channel.new<globin.bus.Chore>(0)
+        chores.push_linear(ch.sink())
+        match move std.sys.Thread.spawn((move ch, handle.share(), o.local), { move a =>
+            let (c, h, l) = move a
+            globin.helpers.worker(move c, move h, l)
+        }) {
+            .Ok(t) => server.push_linear(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                let (c, h, _) = move arg
+                std.sync.Channel.release(move c)
+                h.release()
+            }
+        }
+    }
+
+    let id = globin.meta.Hash20 { b: [0; 20] }
+    let tag = std.bytes.of_str("-GN0100-")
+    for i in 0..20u64 { id.b[i] = if i < 8 { tag[i] } else { 'a' + noise[i] % 26 } }
+    let node = globin.meta.sha1(noise.view_of())
+    let seed = globin.wire.be64(noise.view_of(), 24)
+    let token = globin.meta.Hash20.from(noise.view_of()[32..52]).hex()
+    let cfg = globin.engine.Config { port: o.port, state_dir: o.state_dir.clone(), down_limit: o.down_limit, up_limit: o.up_limit, dht: o.dht, allow_local: o.local, encrypt: o.encrypt, utp: o.utp, utp_first: o.utp_first, map_port: o.map_port, ratio: o.ratio }
+    let dht = globin.dht.Dht.new(node, globin.wire.be64(noise.view_of(), 56))
+    let e = globin.engine.Engine.new(move cfg, id, seed, port, move poller, move listener, move udp, move disks, move chores, move dht, snap.share(), shelf.share())
+    match move std.sys.Thread.spawn((move e, move inbox), { move a =>
+        let (x, i) = move a
+        engine_main(move x, move i)
+    }) {
+        .Ok(t) => threads.push_linear(move t)
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            let (x, i) = move arg
+            x.shut_down()
+            std.sync.Channel.release(move i)
+        }
+    }
+
+    let stream_port: u16 = 0
+    if move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})).ok() is .Some(l) {
+        let _ = try std.sys.Net.set_nonblocking(l, true)
+        stream_port = (try std.sys.Net.local_port(l)).ok() ?? 0
+        match move std.sys.Thread.spawn((move l, stream_port, token.clone(), handle.share(), shelf.share(), stop.share()), { move a =>
+            let (l, p, k, h, s, q) = move a
+            globin.stream.serve(move l, p, k, move h, move s, move q)
+        }) {
+            .Ok(t) => server.push_linear(move t)
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move err
+                let (l, _, _, h, s, q) = move arg
+                std.sys.Net.close_quiet(move l)
+                h.release()
+                Shared.release_mutex(move s)
+                Shared.release_mutex(move q)
+            }
+        }
+    }
+    App { handle: move handle, snap: move snap, shelf: move shelf, token, stream_port, stop: move stop, threads: move threads, server: move server }
+}
+
+/// Saves everything and ends the process. Helpers may be waiting on a slow tracker for seconds,
+/// so they are not waited for.
+pub fn App.finish(move a: App, code: u8) needs { std.sys.Process } {
+    a.handle.cmd(.Quit)
+    Shared.with_mutex(a.stop, { mut s => s = true })
+    let App { handle, snap, shelf, stop, threads, server, .. } = move a
+    threads.drain_with({ move t => std.sys.Thread.join(move t) })
+    std.sys.Process.exit(code)
+    // Not reached; it settles ownership for the compiler.
+    server.drain_with({ move t => std.sys.Thread.join(move t) })
+    handle.release()
+    Shared.release_mutex(move snap)
+    Shared.release_mutex(move shelf)
+    Shared.release_mutex(move stop)
+}
+
+pub fn App.read(a: App) -> globin.bus.Snap { Shared.with_mutex(a.snap, { mut s => s.clone() }) }
+
+/// Links handed over by later starts since the last call.
+pub fn App.opened(a: App) -> Vec<str> { Shared.with_mutex(a.snap, { mut s => std.mem.take(mut s.opened) }) }

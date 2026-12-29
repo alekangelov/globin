@@ -1,0 +1,274 @@
+/// Torrent metadata: `.torrent` files, bare info dictionaries (from magnets) and magnet links.
+namespace globin.meta
+
+priv const MAX_TOTAL: u64 = 1_000_000_000_000_000
+
+@derive(Eq, Show, Copy)
+pub enum Error { NotATorrent, BadInfo, V2Only, TooLarge, BadMagnet }
+
+@derive(Copy, Eq, Show, Hash)
+pub struct Hash20 { pub b: [u8; 20] }
+
+pub struct File {
+    /// Sanitized components joined with `/`, relative to the save folder.
+    pub path: str
+    pub len: u64
+    pub offset: u64
+    /// BEP 47 padding: zeros that are never written to disk.
+    pub pad: bool = false
+}
+
+pub struct Info {
+    pub hash: Hash20
+    pub name: str
+    pub piece_len: u64
+    pub total: u64
+    /// 20 bytes per piece.
+    pub hashes: Vec<u8>
+    pub files: Vec<File>
+    pub private: bool = false
+    /// The original info dictionary, served to magnet peers.
+    pub raw: Vec<u8>
+}
+
+pub struct Torrent {
+    pub info: Info
+    pub trackers: Vec<str>
+    pub web_seeds: Vec<str>
+}
+
+pub struct Magnet {
+    pub hash: Hash20
+    pub name: str
+    pub trackers: Vec<str>
+    pub web_seeds: Vec<str>
+    pub peers: Vec<str>
+}
+
+pub fn Hash20.from(d: [u8]) -> Hash20 {
+    let h = Hash20 { b: [0; 20] }
+    for i in 0..std.num.min<u64>(20, d.len()) { h.b[i] = d[i] }
+    h
+}
+
+pub fn Hash20.hex(h: Hash20) -> str {
+    let o = std.bytes.Bytes.with_capacity(40)
+    for x in h.b { o.push_hex(x.to_u64(), 2, .Lower) }
+    o.into_str_lossy()
+}
+
+pub fn sha1(d: [u8]) -> Hash20 {
+    let h = std.crypto.Sha1.new()
+    h.update(d)
+    let out: [u8; 20] = h.finish()
+    Hash20 { b: out }
+}
+
+pub fn Info.pieces(i: Info) -> u64 { i.hashes.len() / 20 }
+
+pub fn Info.piece_size(i: Info, p: u64) -> u64 {
+    let start = p * i.piece_len
+    std.num.min(i.piece_len, i.total - start)
+}
+
+priv fn is_reserved(stem: str) -> bool {
+    let up = stem.ascii_upper_str()
+    if up == "CON" || up == "PRN" || up == "AUX" || up == "NUL" { return true }
+    if up.len() == 4 && (up.starts_with("COM") || up.starts_with("LPT")) {
+        let c = up.byte(3)
+        return c >= '1' && c <= '9'
+    }
+    false
+}
+
+priv fn is_illegal(c: u8) -> bool {
+    c < 32 || c == 127 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|'
+}
+
+/// Makes one untrusted path component safe on Windows: no separators, drive colons, control
+/// characters, `..`, device names, or trailing dots and spaces.
+pub fn clean_component(s: str) -> str {
+    let o = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) { o.push_byte(if is_illegal(c) { '_' } else { c }) }
+    if o.len() > 200 {
+        let cut: u64 = 200
+        while cut > 0 && (o.byte(cut) & 0xC0) == 0x80 { cut -= 1 }
+        o.truncate(cut)
+    }
+    while o.len() > 0 && (o.byte(o.len() - 1) == '.' || o.byte(o.len() - 1) == ' ') { o.truncate(o.len() - 1) }
+    let out = o.into_str_lossy()
+    if out.is_empty() { return "_" }
+    let parts = out.split(".")
+    if is_reserved(parts[0].trim()) { return "_$out" }
+    out
+}
+
+priv fn file_path(item: globin.bencode.Value, name: str) -> str fails { Error } {
+    let path = name.clone()
+    let parts = match item.field("path.utf-8") { .Some(p) => Option.Some(p), .None => item.field("path") }
+    if parts is .Some(ps) {
+        if ps is .List(cs) {
+            for j in 0..cs.len() {
+                let c = cs[j].as_text() ?? fail Error.BadInfo
+                path.push("/")
+                path.push(clean_component(c))
+            }
+        }
+    }
+    path
+}
+
+/// Reads an info dictionary. `raw` must be its exact original bytes.
+pub fn parse_info(raw: [u8]) -> Info fails { Error } {
+    let v = globin.bencode.parse(raw) ?? fail Error.BadInfo
+    let hash = sha1(raw)
+    let piece_len = v.uint("piece length") ?? 0
+    let hashes = v.bytes("pieces") ?? []
+    if hashes.len() == 0 && v.uint("meta version") == Option.Some(2) { fail .V2Only }
+    if piece_len == 0 || piece_len > 1_073_741_824 { fail .BadInfo }
+    if hashes.len() == 0 || hashes.len() % 20 != 0 { fail .BadInfo }
+    let name = clean_component(v.text("name.utf-8") ?? (v.text("name") ?? hash.hex()))
+    let files: Vec<File> = []
+    let total: u64 = 0
+    if v.field("files") is .Some(fs) {
+        if fs is .List(items) {
+            let seen: Map<str, u64> = Map.new()
+            for i in 0..items.len() {
+                let len = items[i].uint("length") ?? fail Error.BadInfo
+                if len > MAX_TOTAL || total > MAX_TOTAL { fail .TooLarge }
+                let path = file_path(items[i], name)?
+                let pad = (items[i].text("attr") ?? "").contains("p")
+                if !pad {
+                    // Two names can collide after cleaning, or by case on Windows.
+                    if seen.contains(path.ascii_lower_str()) { path = "$path~$i" }
+                    seen.insert(path.ascii_lower_str(), i)
+                }
+                files.push(File { path: move path, len, offset: total, pad })
+                total += len
+            }
+        } else { fail .BadInfo }
+    } else {
+        total = v.uint("length") ?? fail Error.BadInfo
+        if total > MAX_TOTAL { fail .TooLarge }
+        files.push(File { path: name.clone(), len: total, offset: 0 })
+    }
+    if total == 0 { fail .BadInfo }
+    if (total + piece_len - 1) / piece_len != hashes.len() / 20 { fail .BadInfo }
+    let private = v.uint("private") == Option.Some(1)
+    Info { hash, name, piece_len, total, hashes, files, private, raw: raw.to_vec() }
+}
+
+priv fn add_unique(mut xs: Vec<str>, s: str) {
+    let t = s.trim()
+    if !t.is_empty() && t.len() < 2048 && !xs.contains(t) { xs.push(move t) }
+}
+
+/// Reads a `.torrent` file.
+pub fn parse_torrent(d: [u8]) -> Torrent fails { Error } {
+    let span = globin.bencode.span_of(d, "info") ?? fail Error.NotATorrent
+    let info = parse_info(d[span.from..span.to])?
+    let at: u64 = 0
+    let v = globin.bencode.parse_prefix(d, mut at) ?? fail Error.NotATorrent
+    let trackers: Vec<str> = []
+    if v.text("announce") is .Some(a) { add_unique(mut trackers, a) }
+    if v.field("announce-list") is .Some(al) {
+        if al is .List(tiers) {
+            for i in 0..tiers.len() {
+                if tiers[i] is .List(urls) {
+                    for j in 0..urls.len() { if urls[j].as_text() is .Some(u) { add_unique(mut trackers, u) } }
+                }
+            }
+        }
+    }
+    let web_seeds: Vec<str> = []
+    if v.field("url-list") is .Some(ul) {
+        if ul is .List(us) {
+            for i in 0..us.len() { if us[i].as_text() is .Some(u) { add_unique(mut web_seeds, u) } }
+        } else if ul.as_text() is .Some(u) { add_unique(mut web_seeds, u) }
+    }
+    Torrent { info, trackers, web_seeds }
+}
+
+priv fn base32_digit(c: u8) -> Option<u8> {
+    if c >= 'a' && c <= 'z' { return .Some(c - 'a') }
+    if c >= 'A' && c <= 'Z' { return .Some(c - 'A') }
+    if c >= '2' && c <= '7' { return .Some(c - '2' + 26) }
+    .None
+}
+
+/// A v1 info-hash as 40 hex digits or 32 base32 characters.
+pub fn parse_hash(s: str) -> Option<Hash20> {
+    let b = std.bytes.of_str(s)
+    let h = Hash20 { b: [0; 20] }
+    if b.len() == 40 {
+        for i in 0..20u64 {
+            let hi = std.enc.hex_nibble(b[i * 2])?
+            let lo = std.enc.hex_nibble(b[i * 2 + 1])?
+            h.b[i] = hi * 16 + lo
+        }
+        return .Some(h)
+    }
+    if b.len() == 32 {
+        let acc: u64 = 0
+        let bits: u64 = 0
+        let n: u64 = 0
+        for c in b {
+            let v = base32_digit(c)?
+            acc = ((acc << 5) | v.to_u64()) & 0xFFFF
+            bits += 5
+            if bits >= 8 {
+                bits -= 8
+                h.b[n] = ((acc >> bits) & 0xFF).to_u8()
+                n += 1
+            }
+        }
+        return .Some(h)
+    }
+    .None
+}
+
+/// Reads a `magnet:?xt=urn:btih:` link, or a bare info-hash.
+pub fn parse_magnet(text: str) -> Magnet fails { Error } {
+    let s = text.trim()
+    if parse_hash(s) is .Some(h) { return Magnet { hash: h, name: h.hex(), trackers: [], web_seeds: [], peers: [] } }
+    if !s.ascii_lower_str().starts_with("magnet:?") { fail .BadMagnet }
+    let hash: Option<Hash20> = .None
+    let name = ""
+    let trackers: Vec<str> = []
+    let web_seeds: Vec<str> = []
+    let peers: Vec<str> = []
+    let query = s[8..].clone()
+    for part in query.split("&") {
+        let eq = part.find("=") ?? part.len()
+        if eq >= part.len() { continue }
+        let key = part[0..eq].clone().ascii_lower_str()
+        let val = ""
+        std.enc.push_percent_decode_form_lossy(mut val, part[eq + 1..])
+        if key == "xt" || key.starts_with("xt.") {
+            if val.ascii_lower_str().starts_with("urn:btih:") {
+                if parse_hash(val[9..].clone()) is .Some(h) { hash = .Some(h) }
+            }
+        } else if key == "dn" {
+            name = val.clone()
+        } else if key == "tr" || key.starts_with("tr.") {
+            add_unique(mut trackers, val)
+        } else if key == "ws" {
+            add_unique(mut web_seeds, val)
+        } else if key == "x.pe" {
+            add_unique(mut peers, val)
+        }
+    }
+    let h = hash ?? fail Error.BadMagnet
+    if name.is_empty() { name = h.hex() }
+    Magnet { hash: h, name, trackers, web_seeds, peers }
+}
+
+pub fn magnet_link(hash: Hash20, name: str, trackers: Vec<str>) -> str {
+    let s = "magnet:?xt=urn:btih:${hash.hex()}&dn="
+    std.url.encode_component(mut s, name)
+    for t in trackers {
+        s.push("&tr=")
+        std.url.encode_component(mut s, t)
+    }
+    s
+}

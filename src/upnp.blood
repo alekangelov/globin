@@ -1,0 +1,119 @@
+/// Opens our port on the home router with NAT-PMP, or with UPnP when that gets no answer.
+namespace globin.upnp
+
+priv const SEC: u64 = 1_000_000_000
+
+priv fn wait_reply(fd: std.os.Fd, ns: u64, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let end = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < end {
+        buf.clear()
+        if (try std.sys.Net.recv_from(fd, mut buf, 4096)).is_ok() { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+/// NAT-PMP (RFC 6886) to the likely gateway of each private interface.
+priv fn nat_pmp(fd: std.os.Fd, port: u16) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let .Some(ips) = (try std.sys.Net.local_addrs()).ok() else { return false }
+    let buf = std.bytes.Bytes.new()
+    for ip in ips {
+        let o = ip.octets()
+        if !is_private(o) { continue }
+        o[3] = 1
+        let ok: u64 = 0
+        for proto in [1u8, 2u8] {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(0)
+            b.push_byte(proto)
+            b.push_u16_be(0)
+            b.push_u16_be(port)
+            b.push_u16_be(port)
+            b.push_u32_be(7200)
+            if (try std.sys.Net.send_to(fd, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(o), 5351), b.view_of())).is_err() { continue }
+            if wait_reply(fd, SEC / 2, mut buf) && buf.len() >= 16 && buf.byte(1) == 128 + proto && buf.byte(2) == 0 && buf.byte(3) == 0 { ok += 1 }
+        }
+        if ok > 0 { return true }
+    }
+    false
+}
+
+priv fn is_private(o: [u8; 4]) -> bool {
+    o[0] == 10 || (o[0] == 192 && o[1] == 168) || (o[0] == 172 && o[1] >= 16 && o[1] < 32)
+}
+
+/// The text between `<tag>` and `</tag>`, searching from `from`.
+pub fn between(s: str, tag: str, from: u64) -> Option<str> {
+    let tail = s[from..]
+    let a = (tail.find("<$tag>") ?? return .None) + tag.len() + 2
+    let b = tail[a..].find("</$tag>") ?? return .None
+    .Some(tail[a..a + b].clone())
+}
+
+/// One small HTTP exchange with a device on the local network.
+priv fn exchange(addr: std.sys.SocketAddr, request: str) -> Option<str> needs { std.sys.Net } {
+    let .Some(fd) = move (try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 3, nsec: 0 }))).ok() else { return .None }
+    let buf = std.bytes.Bytes.new()
+    if (try std.sys.Net.send(fd, std.bytes.of_str(request).view_of())).is_ok() {
+        while buf.len() < 262_144 {
+            let n = (try std.sys.Net.recv_upto(fd, mut buf, 16384)).ok() ?? 0
+            if n == 0 { break }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    .Some(buf.into_str_lossy())
+}
+
+priv fn upnp(fd: std.os.Fd, port: u16) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let ask = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+    let group = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([239, 255, 255, 250]), 1900)
+    if (try std.sys.Net.send_to(fd, group, std.bytes.of_str(ask).view_of())).is_err() { return false }
+    let buf = std.bytes.Bytes.new()
+    if !wait_reply(fd, 3 * SEC, mut buf) { return false }
+    let reply = buf.into_str_lossy()
+    let at = reply.ascii_lower_str().find("location:") ?? return false
+    let line = reply[at + 9..]
+    let url = line[0..line.find("\r") ?? line.len()].trim().clone()
+    let u = std.url.parse(url) ?? return false
+    let addr = std.sys.SocketAddr.parse_ip(u.host, u.port ?? 80) ?? return false
+    // Only ever talk to a device on our own network, whatever the reply claims.
+    if !(match addr { .V4 { ip, .. } => is_private(ip.octets()), .V6 { .. } => false }) { return false }
+    let page = exchange(addr, "GET ${u.path} HTTP/1.0\r\nHost: ${u.host}\r\n\r\n") ?? return false
+    for kind in ["WANIPConnection:1", "WANIPConnection:2", "WANPPPConnection:1"] {
+        let svc = "urn:schemas-upnp-org:service:$kind"
+        let s = page.find(svc) ?? continue
+        let control = between(page, "controlURL", s) ?? continue
+        if control.starts_with("http") { let cu = std.url.parse(control) ?? continue; control = cu.path.clone() }
+        if !control.starts_with("/") { control = "/$control" }
+        let me = local_ip_like(addr) ?? return false
+        let ok = true
+        for proto in ["TCP", "UDP"] {
+            let body = "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:AddPortMapping xmlns:u=\"$svc\"><NewRemoteHost></NewRemoteHost><NewExternalPort>$port</NewExternalPort><NewProtocol>$proto</NewProtocol><NewInternalPort>$port</NewInternalPort><NewInternalClient>$me</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>Globin</NewPortMappingDescription><NewLeaseDuration>7200</NewLeaseDuration></u:AddPortMapping></s:Body></s:Envelope>"
+            let req = "POST $control HTTP/1.0\r\nHost: ${u.host}\r\nContent-Type: text/xml\r\nSOAPAction: \"$svc#AddPortMapping\"\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+            let r = exchange(addr, req) ?? ""
+            if !r.contains(" 200 ") { ok = false }
+        }
+        return ok
+    }
+    false
+}
+
+/// Our address on the same /24 as the router.
+priv fn local_ip_like(router: std.sys.SocketAddr) -> Option<str> needs { std.sys.Net } {
+    let want = match router { .V4 { ip, .. } => ip.octets(), .V6 { .. } => return .None }
+    let ips = (try std.sys.Net.local_addrs()).ok()?
+    for ip in ips {
+        let o = ip.octets()
+        if o[0] == want[0] && o[1] == want[1] && o[2] == want[2] { return .Some(ip.text()) }
+    }
+    .None
+}
+
+/// Tries to open TCP and UDP `port`. Returns how it was done, or an empty string.
+pub fn map(port: u16) -> str needs { std.sys.Net, std.sys.Clock } {
+    let .Some(fd) = move (try std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))).ok() else { return "" }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let how = if nat_pmp(fd, port) { "NAT-PMP" } else if upnp(fd, port) { "UPnP" } else { "" }
+    std.sys.Net.close_quiet(move fd)
+    how
+}

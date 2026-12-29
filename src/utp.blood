@@ -1,0 +1,452 @@
+/// uTP (BEP 29): a reliable stream over UDP that yields to other traffic by watching how long its
+/// packets queue. One `Sock` per connection, as a pure state machine; the engine owns the socket.
+namespace globin.utp
+
+/// Stream bytes per packet. With headers it fits common tunnels without being split.
+pub const PAYLOAD: u64 = 1360
+/// How much the other side may send before we answer. We never hold data back, so it is constant.
+priv const WINDOW: u32 = 2_097_152
+priv const HEAD: u64 = 20
+
+priv const DATA: u8 = 0
+priv const FIN: u8 = 1
+priv const STATE: u8 = 2
+priv const RESET: u8 = 3
+priv const SYN: u8 = 4
+
+/// The queueing delay we aim for, in microseconds.
+priv const TARGET: f64 = 100_000.0
+/// Slots for packets that arrive ahead of a missing one.
+priv const AHEAD: u64 = 2048
+priv const MAX_CWND: f64 = 2_097_152.0
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Calling, Open, Closed }
+
+priv struct Sent {
+    priv packet: std.bytes.Bytes
+    priv size: u64
+    priv at_us: u64
+    priv tries: u32 = 1
+    /// The other side has it, though something before it is missing.
+    priv got: bool = false
+    /// Counted as lost and waiting to go out again.
+    priv lost: bool = false
+}
+
+pub struct Sock {
+    pub addr: std.sys.SocketAddr
+    pub phase: Phase
+    /// In-order bytes for the engine to take.
+    pub inp: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv rid: u16
+    priv sid: u16
+    /// The next number to send, and the last one received in order.
+    priv seq: u16
+    priv ack: u16
+    /// Entries before `head` are finished with; they are dropped a few hundred at a time.
+    priv sent: Vec<Sent> = []
+    priv head: u64 = 0
+    priv flying: u64 = 0
+    priv lost: u64 = 0
+    priv cwnd: f64 = 5440.0
+    priv peer_wnd: u64 = 1_048_576
+    priv slow_start: bool = true
+    /// One slowdown per round trip: ignore further losses up to this number.
+    priv cut_seq: u16 = 0
+    priv cutting: bool = false
+    priv dups: u32 = 0
+    /// The smallest delay seen in this minute and the last two.
+    priv base: [u32; 3] = [0xFFFF_FFFF; 3]
+    priv base_us: u64 = 0
+    priv their_diff: u32 = 0
+    priv srtt: f64 = 0.0
+    priv var: f64 = 0.0
+    priv rto_us: u64 = 1_000_000
+    priv due_us: u64 = 0
+    priv timeouts: u32 = 0
+    priv later: Vec<Option<std.bytes.Bytes>> = []
+    /// How far past `ack` the furthest stored packet is.
+    priv reach: u16 = 0
+    priv fin: Option<u16> = .None
+    priv owe: bool = false
+}
+
+/// The connection number a packet is addressed to, or `None` when it is not uTP.
+pub fn id_of(d: [u8]) -> Option<u16> {
+    if d.len() < HEAD || (d[0] & 0x0F) != 1 || (d[0] >> 4) > SYN { return .None }
+    .Some(globin.wire.be16(d, 2))
+}
+
+pub fn is_syn(d: [u8]) -> bool { d[0] >> 4 == SYN }
+
+pub fn is_reset(d: [u8]) -> bool { d[0] >> 4 == RESET }
+
+/// Whether a packet belongs to this connection. Resets and repeated calls carry the other number.
+pub fn Sock.owns(s: Sock, from: std.sys.SocketAddr, id: u16, other: bool) -> bool {
+    (s.rid == id || (other && s.sid == id)) && s.addr == from
+}
+
+priv fn Sock.packet(s: Sock, kind: u8, id: u16, now: u64, ext: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(HEAD + PAYLOAD)
+    b.push_byte((kind << 4) | 1)
+    b.push_byte(ext)
+    b.push_u16_be(id)
+    b.push_u32_be((now & 0xFFFF_FFFF).to_u32())
+    b.push_u32_be(s.their_diff)
+    b.push_u32_be(WINDOW)
+    b.push_u16_be(s.seq)
+    b.push_u16_be(s.ack)
+    b
+}
+
+/// Calls a peer. `noise` picks the connection number.
+pub fn Sock.dial(addr: std.sys.SocketAddr, noise: u64, now: u64, mut out: Vec<globin.dht.Out>) -> Sock {
+    let rid = (noise & 0xFFFF).to_u16()
+    let s = Sock { addr, phase: .Calling, rid, sid: rid.wrapping_add(1), seq: 1, ack: 0 }
+    let p = s.packet(SYN, rid, now, 0)
+    s.enqueue(move p, 0, now, mut out)
+    s
+}
+
+/// Accepts a call from its first packet.
+pub fn Sock.accept(addr: std.sys.SocketAddr, d: [u8], noise: u64, now: u64, mut out: Vec<globin.dht.Out>) -> Sock {
+    let id = globin.wire.be16(d, 2)
+    let s = Sock { addr, phase: .Open, rid: id.wrapping_add(1), sid: id, seq: (noise & 0xFFFF).to_u16(), ack: globin.wire.be16(d, 16) }
+    s.their_diff = (now & 0xFFFF_FFFF).to_u32().wrapping_sub(globin.wire.be32(d, 4))
+    s.owe = true
+    s.answer(now, mut out)
+    s
+}
+
+/// Numbers a packet, keeps it until it is acknowledged, and sends it.
+priv fn Sock.enqueue(mut s: Sock, move p: std.bytes.Bytes, size: u64, now: u64, mut out: Vec<globin.dht.Out>) {
+    if s.waiting() == 0 { s.due_us = now + s.rto_us }
+    out.push(globin.dht.Out { to: s.addr, data: p.clone() })
+    s.sent.push(Sent { packet: move p, size, at_us: now })
+    s.flying += size
+    s.seq = s.seq.wrapping_add(1)
+    s.owe = false
+}
+
+/// Packets sent but not yet acknowledged.
+priv fn Sock.waiting(s: Sock) -> u64 { s.sent.len() - s.head }
+
+/// How many bytes may be written now.
+pub fn Sock.room(s: Sock) -> u64 {
+    if s.phase != Phase.Open || s.lost > 0 || s.waiting() >= 1800 { return 0 }
+    std.u64.saturating_sub(std.num.min(s.cwnd.to_u64(), s.peer_wnd), s.flying)
+}
+
+/// Sends one packet of stream data, at most `PAYLOAD` bytes.
+pub fn Sock.write(mut s: Sock, data: [u8], now: u64, mut out: Vec<globin.dht.Out>) {
+    let p = s.packet(DATA, s.sid, now, 0)
+    p.push_bytes(data)
+    s.enqueue(move p, data.len(), now, mut out)
+}
+
+/// Says goodbye. Whatever is unacknowledged is given up.
+pub fn Sock.close(mut s: Sock, now: u64, mut out: Vec<globin.dht.Out>) {
+    if s.phase == Phase.Open { out.push(globin.dht.Out { to: s.addr, data: s.packet(FIN, s.sid, now, 0) }) }
+    s.phase = .Closed
+}
+
+/// The reply to a packet for a connection we do not have.
+pub fn refuse(to: std.sys.SocketAddr, d: [u8], mut out: Vec<globin.dht.Out>) {
+    let b = std.bytes.Bytes.new()
+    b.push_byte((RESET << 4) | 1)
+    b.push_byte(0)
+    b.push_u16_be(globin.wire.be16(d, 2))
+    b.push_u64_be(0)
+    b.push_u32_be(0)
+    b.push_u16_be(0)
+    b.push_u16_be(globin.wire.be16(d, 16))
+    out.push(globin.dht.Out { to, data: b })
+}
+
+/// Acknowledges what arrived, unless a data packet has already done so.
+pub fn Sock.answer(mut s: Sock, now: u64, mut out: Vec<globin.dht.Out>) {
+    if !s.owe { return }
+    s.owe = false
+    if s.reach < 2 { out.push(globin.dht.Out { to: s.addr, data: s.packet(STATE, s.sid, now, 0) }); return }
+    // Name what we have beyond the gap: bit 0 stands for `ack + 2`.
+    let words = std.num.min<u64>((s.reach.to_u64() - 1 + 31) / 32, 16)
+    let b = s.packet(STATE, s.sid, now, 1)
+    b.push_byte(0)
+    b.push_byte((words * 4).to_u8())
+    for i in 0..words * 4 {
+        let v: u8 = 0
+        for bit in 0..8u64 {
+            let n = s.ack.wrapping_add((2 + i * 8 + bit).to_u16())
+            if i * 8 + bit + 2 <= s.reach.to_u64() && s.later[n.to_u64() % AHEAD] is .Some(_) { v = v | (1u8 << bit.to_u8()) }
+        }
+        b.push_byte(v)
+    }
+    out.push(globin.dht.Out { to: s.addr, data: b })
+}
+
+/// Handles one packet for this connection.
+pub fn Sock.take(mut s: Sock, d: [u8], now: u64, mut out: Vec<globin.dht.Out>) {
+    if s.phase == Phase.Closed { return }
+    let kind = d[0] >> 4
+    if kind == RESET { s.phase = .Closed; return }
+    let seq = globin.wire.be16(d, 16)
+    let ack = globin.wire.be16(d, 18)
+    // Skip the extensions, remembering a selective acknowledgement.
+    let ext = d[1]
+    let at = HEAD
+    let sack_at: u64 = 0
+    let sack_len: u64 = 0
+    while ext != 0 {
+        if at + 2 > d.len() { return }
+        let len = d[at + 1].to_u64()
+        if at + 2 + len > d.len() { return }
+        if ext == 1 { sack_at = at + 2; sack_len = len }
+        ext = d[at]
+        at += 2 + len
+    }
+    if kind == SYN {
+        // Our answer was lost; say it again.
+        s.owe = true
+        return
+    }
+    if s.phase == Phase.Calling {
+        if kind != STATE || ack != s.seq.wrapping_sub(1) { return }
+        s.phase = .Open
+        s.ack = seq.wrapping_sub(1)
+    }
+    s.their_diff = (now & 0xFFFF_FFFF).to_u32().wrapping_sub(globin.wire.be32(d, 4))
+    s.peer_wnd = globin.wire.be32(d, 12).to_u64()
+    s.on_ack(ack, d[sack_at..sack_at + sack_len], globin.wire.be32(d, 8), kind == STATE, now)
+    s.repair(now, mut out)
+    if kind == DATA || kind == FIN {
+        s.owe = true
+        if kind == FIN { s.fin = .Some(seq) }
+        s.accept_data(seq, d[at..])
+        if s.fin == Option.Some(s.ack) { s.phase = .Closed }
+    }
+}
+
+priv fn Sock.accept_data(mut s: Sock, seq: u16, data: [u8]) {
+    let ahead = seq.wrapping_sub(s.ack).to_u64()
+    if ahead == 0 || ahead >= AHEAD { return }
+    if ahead > 1 {
+        if s.later.len() == 0 { for _ in 0..AHEAD { s.later.push(.None) } }
+        let k = seq.to_u64() % AHEAD
+        if s.later[k] is .None {
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(data)
+            s.later[k] = .Some(b)
+        }
+        s.reach = std.num.max(s.reach, ahead.to_u16())
+        return
+    }
+    s.inp.push_bytes(data)
+    s.advance()
+    while s.reach > 0 {
+        let k = s.ack.wrapping_add(1).to_u64() % AHEAD
+        let .Some(b) = std.mem.take(mut s.later[k]) else { return }
+        s.inp.push_bytes(b.view_of())
+        s.advance()
+    }
+}
+
+priv fn Sock.advance(mut s: Sock) {
+    s.ack = s.ack.wrapping_add(1)
+    if s.reach > 0 { s.reach -= 1 }
+}
+
+priv fn Sock.on_ack(mut s: Sock, ack: u16, sack: [u8], delay: u32, bare: bool, now: u64) {
+    let n = s.waiting()
+    if n == 0 { return }
+    let first = s.seq.wrapping_sub(n.to_u16())
+    let done = ack.wrapping_sub(first).wrapping_add(1).to_u64()
+    // Older than what we already know, or never sent.
+    if done > n { return }
+    let acked: u64 = 0
+    for _ in 0..done {
+        let i = s.head
+        s.head += 1
+        if s.sent[i].got { continue }
+        let size = s.sent[i].size
+        acked += size
+        if s.sent[i].lost { s.lost -= 1 } else { s.flying -= size }
+        if s.sent[i].tries == 1 { s.time_trip((now - s.sent[i].at_us).to_f64()) }
+    }
+    if s.head == s.sent.len() { s.sent.clear(); s.head = 0 }
+    else if s.head >= 512 { s.sent.drop_front(s.head); s.head = 0 }
+    if done > 0 { s.dups = 0 } else if bare { s.dups += 1 }
+    // Bit `i` stands for `ack + 2 + i`, which is entry `i + 1` of what is left.
+    let seen: u32 = 0
+    let i = sack.len() * 8
+    while i > 0 {
+        i -= 1
+        let k = i + 1
+        if k >= s.waiting() { continue }
+        if ((sack[i / 8] >> (i % 8).to_u8()) & 1) == 1 {
+            seen += 1
+            if !s.sent[s.head + k].got {
+                let size = s.sent[s.head + k].size
+                acked += size
+                if s.sent[s.head + k].lost { s.lost -= 1; s.sent[s.head + k].lost = false } else { s.flying -= size }
+                s.sent[s.head + k].got = true
+            }
+        } else if seen >= 3 { s.lose(k, now) }
+    }
+    if (seen >= 3 || s.dups >= 3) && s.waiting() > 0 { s.lose(0, now); s.dups = 0 }
+    if s.cutting && ack.wrapping_sub(s.cut_seq) < 32768 { s.cutting = false }
+    if acked == 0 { return }
+    s.timeouts = 0
+    s.due_us = now + s.rto_us
+    s.steer(acked, delay, now)
+}
+
+/// Marks a packet lost, unless it only just went out again.
+priv fn Sock.lose(mut s: Sock, k: u64, now: u64) {
+    if s.sent[s.head + k].got || s.sent[s.head + k].lost { return }
+    if s.sent[s.head + k].tries > 1 && now < s.sent[s.head + k].at_us + (s.srtt * 1.2).to_u64() { return }
+    s.sent[s.head + k].lost = true
+    s.lost += 1
+    s.flying -= s.sent[s.head + k].size
+    if s.cutting { return }
+    s.cutting = true
+    s.cut_seq = s.seq.wrapping_sub(1)
+    s.slow_start = false
+    s.cwnd = std.num.max(s.cwnd * 0.5, 2720.0)
+}
+
+priv fn Sock.time_trip(mut s: Sock, us: f64) {
+    if s.srtt == 0.0 { s.srtt = us; s.var = us / 2.0 }
+    else {
+        let off = if us > s.srtt { us - s.srtt } else { s.srtt - us }
+        s.var += (off - s.var) / 4.0
+        s.srtt += (us - s.srtt) / 8.0
+    }
+    s.rto_us = std.num.clamp<u64>((s.srtt + s.var * 4.0).to_u64(), 500_000, 8_000_000)
+}
+
+/// Adjusts the window from the delay our packets saw: grow below the target, shrink above it.
+priv fn Sock.steer(mut s: Sock, acked: u64, delay: u32, now: u64) {
+    // Zero means the other side has not measured yet.
+    if delay == 0 { return }
+    if now > s.base_us + 60_000_000 {
+        s.base_us = now
+        s.base = [delay, s.base[0], s.base[1]]
+    }
+    s.base[0] = std.num.min(s.base[0], delay)
+    let low = std.num.min(s.base[0], std.num.min(s.base[1], s.base[2]))
+    let queue = (delay - low).to_f64()
+    // A window we are not filling says nothing about the path.
+    if s.flying.to_f64() + acked.to_f64() < s.cwnd * 0.6 { return }
+    if s.slow_start {
+        if queue < TARGET * 0.5 { s.cwnd = std.num.min(s.cwnd + acked.to_f64(), MAX_CWND); return }
+        s.slow_start = false
+    }
+    let off = std.num.max((TARGET - queue) / TARGET, -1.0)
+    s.cwnd = std.num.clamp<f64>(s.cwnd + 3000.0 * off * acked.to_f64() / s.cwnd, 2720.0, MAX_CWND)
+}
+
+/// Sends lost packets again as far as the window allows.
+priv fn Sock.repair(mut s: Sock, now: u64, mut out: Vec<globin.dht.Out>) {
+    if s.lost == 0 { return }
+    for k in 0..s.waiting() {
+        if s.lost == 0 { return }
+        if !s.sent[s.head + k].lost { continue }
+        let size = s.sent[s.head + k].size
+        if s.flying > 0 && s.flying + size > s.cwnd.to_u64() { return }
+        s.sent[s.head + k].lost = false
+        s.sent[s.head + k].tries += 1
+        s.sent[s.head + k].at_us = now
+        s.sent[s.head + k].packet.put_u32_be(4, (now & 0xFFFF_FFFF).to_u32())
+        s.sent[s.head + k].packet.put_u32_be(8, s.their_diff)
+        s.sent[s.head + k].packet.put_u16_be(18, s.ack)
+        s.lost -= 1
+        s.flying += size
+        out.push(globin.dht.Out { to: s.addr, data: s.sent[s.head + k].packet.clone() })
+    }
+}
+
+/// Call about ten times a second: handles silence.
+pub fn Sock.tick(mut s: Sock, now: u64, mut out: Vec<globin.dht.Out>) {
+    if s.phase == Phase.Closed || s.waiting() == 0 || now < s.due_us { return }
+    s.timeouts += 1
+    if s.timeouts > 6 { s.phase = .Closed; return }
+    s.rto_us = std.num.min<u64>(s.rto_us * 2, 8_000_000)
+    s.due_us = now + s.rto_us
+    s.cwnd = 2720.0
+    s.slow_start = true
+    s.cutting = false
+    for k in 0..s.waiting() { if !s.sent[s.head + k].got && !s.sent[s.head + k].lost { s.sent[s.head + k].lost = true; s.lost += 1 } }
+    s.flying = 0
+    s.repair(now, mut out)
+}
+
+/// Sends `total` bytes from one socket to another over a simulated line, in 1 ms steps. Every
+/// `drop`th packet vanishes and every `swap`th arrives late.
+priv fn carry(total: u64, delay_ms: u64, drop: u64, swap: u64) -> (bool, u64, u64) {
+    let a_at = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), 1)
+    let b_at = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 2]), 2)
+    let line: Vec<(u64, bool, std.bytes.Bytes)> = []
+    let out: Vec<globin.dht.Out> = []
+    let a = Sock.dial(b_at, 65535, 5_000_000, mut out)
+    let b: Option<Sock> = .None
+    let wrote: u64 = 0
+    let read: u64 = 0
+    let good = true
+    let count: u64 = 0
+    let ms: u64 = 5000
+    while read < total && ms < 125_000 {
+        ms += 1
+        let now = ms * 1000
+        while a.room() >= PAYLOAD && wrote < total {
+            let p: Vec<u8> = []
+            for i in 0..std.num.min(PAYLOAD, total - wrote) { p.push(((wrote + i) * 7 % 251).to_u8()) }
+            wrote += p.len()
+            a.write(p.view_of(), now, mut out)
+        }
+        let back: Vec<globin.dht.Out> = []
+        let rest: Vec<(u64, bool, std.bytes.Bytes)> = []
+        for x in line {
+            if x.0 > ms { rest.push(x.clone()); continue }
+            if !x.1 { a.take(x.2.view_of(), now, mut out); continue }
+            if b is .None && is_syn(x.2.view_of()) { b = .Some(Sock.accept(a_at, x.2.view_of(), 65530, now, mut back)); continue }
+            let t = std.mem.take(mut b)
+            if move t is .Some(s) { s.take(x.2.view_of(), now, mut back); b = .Some(move s) }
+        }
+        line = rest
+        let t = std.mem.take(mut b)
+        if move t is .Some(s) {
+            for i in 0..s.inp.len() { if s.inp.byte(i) != ((read + i) * 7 % 251).to_u8() { good = false } }
+            read += s.inp.len()
+            s.inp.clear()
+            s.answer(now, mut back)
+            if ms % 100 == 0 { s.tick(now, mut back) }
+            b = .Some(move s)
+        }
+        if ms % 100 == 0 { a.tick(now, mut out) }
+        for x in out {
+            count += 1
+            if drop > 0 && count % drop == 0 { continue }
+            line.push((ms + delay_ms + (if swap > 0 && count % swap == 0 { 7 } else { 0 }), true, x.data.clone()))
+        }
+        for x in back { line.push((ms + delay_ms, false, x.data.clone())) }
+        out = []
+    }
+    (good && read == total, ms - 5000, count)
+}
+
+test "a clean line delivers everything once" {
+    let (ok, _, packets) = carry(1_000_000, 10, 0, 0)
+    assert ok && packets == 1_000_000 / PAYLOAD + 2
+}
+
+test "loss and reordering are repaired" {
+    let (ok, ms, packets) = carry(600_000, 10, 23, 11)
+    assert ok && ms < 20_000 && packets < 700
+}
+
+test "a lost call is repeated" {
+    // The very first packet is dropped.
+    let (ok, _, _) = carry(4000, 5, 5, 0)
+    assert ok
+}

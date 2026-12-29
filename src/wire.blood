@@ -1,0 +1,167 @@
+/// Big-endian fields, compact addresses, and the peer wire messages (BEP 3, 6, 10).
+namespace globin.wire
+
+pub const CHOKE: u8 = 0
+pub const UNCHOKE: u8 = 1
+pub const INTERESTED: u8 = 2
+pub const NOT_INTERESTED: u8 = 3
+pub const HAVE: u8 = 4
+pub const BITFIELD: u8 = 5
+pub const REQUEST: u8 = 6
+pub const PIECE: u8 = 7
+pub const CANCEL: u8 = 8
+pub const PORT: u8 = 9
+pub const SUGGEST: u8 = 13
+pub const HAVE_ALL: u8 = 14
+pub const HAVE_NONE: u8 = 15
+pub const REJECT: u8 = 16
+pub const ALLOWED_FAST: u8 = 17
+pub const EXTENDED: u8 = 20
+
+/// The ids we ask peers to use when they send extension messages to us.
+pub const EXT_METADATA: u8 = 1
+pub const EXT_PEX: u8 = 2
+
+pub const HANDSHAKE_LEN: u64 = 68
+
+@inline
+pub fn be16(d: [u8], at: u64) -> u16 { (d[at].to_u16() << 8) | d[at + 1].to_u16() }
+
+@inline
+pub fn be32(d: [u8], at: u64) -> u32 {
+    (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32()
+}
+
+@inline
+pub fn be64(d: [u8], at: u64) -> u64 { (be32(d, at).to_u64() << 32) | be32(d, at + 4).to_u64() }
+
+pub fn compact4(d: [u8], at: u64) -> std.sys.SocketAddr {
+    let o: [u8; 4] = [d[at], d[at + 1], d[at + 2], d[at + 3]]
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(o), be16(d, at + 4))
+}
+
+pub fn compact6(d: [u8], at: u64) -> std.sys.SocketAddr {
+    let o: [u8; 16] = [0; 16]
+    for i in 0..16u64 { o[i] = d[at + i] }
+    std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(o), be16(d, at + 16))
+}
+
+pub fn read_compact(d: [u8], v6: bool, mut out: Vec<std.sys.SocketAddr>) {
+    let step: u64 = if v6 { 18 } else { 6 }
+    let at: u64 = 0
+    while at + step <= d.len() && out.len() < 2000 {
+        out.push(if v6 { compact6(d, at) } else { compact4(d, at) })
+        at += step
+    }
+}
+
+/// Appends an IPv4 address in compact form. Other families append nothing.
+pub fn push_compact4(mut out: std.bytes.Bytes, a: std.sys.SocketAddr) -> bool {
+    match a {
+        .V4 { ip, port } => {
+            let o = ip.octets()
+            for x in o { out.push_byte(x) }
+            out.push_u16_be(port)
+            true
+        }
+        .V6 { .. } => false
+    }
+}
+
+pub fn port_of(a: std.sys.SocketAddr) -> u16 {
+    match a { .V4 { port, .. } => port, .V6 { port, .. } => port }
+}
+
+/// Whether an address handed to us by a stranger is one we should dial.
+pub fn dialable(a: std.sys.SocketAddr) -> bool {
+    match a {
+        .V4 { ip, port } => {
+            let o = ip.octets()
+            port != 0 && o[0] != 0 && o[0] != 127 && o[0] < 224
+        }
+        .V6 { ip, port, .. } => {
+            let o = ip.octets()
+            port != 0 && (o[0] & 0xE0) == 0x20
+        }
+    }
+}
+
+pub fn handshake(mut out: std.bytes.Bytes, hash: globin.meta.Hash20, id: globin.meta.Hash20) {
+    out.push_byte(19)
+    out.push_str("BitTorrent protocol")
+    // Extension protocol (BEP 10), DHT (BEP 5) and the fast extension (BEP 6).
+    let reserved: [u8; 8] = [0, 0, 0, 0, 0, 0x10, 0, 0x05]
+    out.push_bytes(reserved)
+    out.push_bytes(hash.b)
+    out.push_bytes(id.b)
+}
+
+pub fn message(mut out: std.bytes.Bytes, id: u8) {
+    out.push_u32_be(1)
+    out.push_byte(id)
+}
+
+pub fn have(mut out: std.bytes.Bytes, piece: u32) {
+    out.push_u32_be(5)
+    out.push_byte(HAVE)
+    out.push_u32_be(piece)
+}
+
+/// `REQUEST`, `CANCEL` and `REJECT` share one shape.
+pub fn triple(mut out: std.bytes.Bytes, id: u8, piece: u32, begin: u32, len: u32) {
+    out.push_u32_be(13)
+    out.push_byte(id)
+    out.push_u32_be(piece)
+    out.push_u32_be(begin)
+    out.push_u32_be(len)
+}
+
+pub fn bitfield(mut out: std.bytes.Bytes, b: globin.bits.Bits) {
+    out.push_u32_be((1 + b.raw.len()).to_u32())
+    out.push_byte(BITFIELD)
+    out.push_bytes(b.raw.view_of())
+}
+
+pub fn piece(mut out: std.bytes.Bytes, index: u32, begin: u32, data: [u8]) {
+    out.push_u32_be((9 + data.len()).to_u32())
+    out.push_byte(PIECE)
+    out.push_u32_be(index)
+    out.push_u32_be(begin)
+    out.push_bytes(data)
+}
+
+pub fn extended(mut out: std.bytes.Bytes, id: u8, body: [u8]) {
+    out.push_u32_be((2 + body.len()).to_u32())
+    out.push_byte(EXTENDED)
+    out.push_byte(id)
+    out.push_bytes(body)
+}
+
+/// Names a client from its Azureus-style peer id (`-qB5000-`).
+pub fn client_name(id: globin.meta.Hash20) -> str {
+    if id.b[0] != '-' || id.b[7] != '-' { return "Unknown" }
+    let code = std.bytes.Bytes.new()
+    code.push_byte(id.b[1])
+    code.push_byte(id.b[2])
+    let c = code.into_str_lossy()
+    let name = if c == "qB" { "qBittorrent" }
+        else if c == "TR" { "Transmission" }
+        else if c == "UT" { "uTorrent" }
+        else if c == "DE" { "Deluge" }
+        else if c == "LT" { "libtorrent" }
+        else if c == "lt" { "rTorrent" }
+        else if c == "BI" { "BiglyBT" }
+        else if c == "AZ" { "Vuze" }
+        else if c == "GN" { "Globin" }
+        else if c == "WW" { "WebTorrent" }
+        else { return "Unknown" }
+    let v = std.bytes.Bytes.new()
+    for i in 3..6u64 {
+        let d = id.b[i]
+        if i > 3 { v.push_byte('.') }
+        if d >= '0' && d <= '9' { v.push_byte(d) }
+        else if d >= 'A' && d <= 'Z' { v.push_u64((d - 'A').to_u64() + 10) }
+        else { v.push_byte('0') }
+    }
+    "$name ${v.into_str_lossy()}"
+}

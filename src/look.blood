@@ -1,0 +1,123 @@
+/// Colours and shapes that follow each system: its light/dark setting, accent colour and corners.
+namespace globin.look
+
+priv const HKCU: u64 = 0xFFFF_FFFF_8000_0001
+priv const DWORD_ONLY: u32 = 0x10
+
+@target(os: "windows")
+pub shareable extern service Registry {
+    fn RegGetValueW(key: u64, @ptr sub: [u16], @ptr name: [u16], flags: u32, kind: u64, mut data: u32, mut size: u32) -> i32 = "RegGetValueW"
+}
+
+priv fn wide(s: str) -> Vec<u16> {
+    let w = std.utf16.utf8_to_utf16(s)
+    w.push(0)
+    w
+}
+
+priv fn setting(sub: str, name: str) -> Option<u32> needs { Registry } {
+    let a = wide(sub)
+    let b = wide(name)
+    let data: u32 = 0
+    let size: u32 = 4
+    if Registry.RegGetValueW(HKCU, a.view_of(), b.view_of(), DWORD_ONLY, 0, mut data, mut size) == 0 { .Some(data) } else { .None }
+}
+
+@derive(Copy)
+pub struct Look {
+    pub dark: bool
+    pub base: ui.Color
+    pub layer: ui.Color
+    pub line: ui.Color
+    pub hover: ui.Color
+    pub pick: ui.Color
+    pub text: ui.Color
+    pub dim: ui.Color
+    pub accent: ui.Color
+    pub on_accent: ui.Color
+    pub track: ui.Color
+    pub bad: ui.Color
+    /// Corner size of buttons, rows and boxes.
+    pub radius: f32
+    /// Whether the chosen sidebar entry carries an accent mark, as on Windows 11.
+    pub marks: bool
+}
+
+priv fn grey(n: u8) -> ui.Color { ui.Color.srgb(n, n, n, 1.0) }
+
+/// `theme` overrides the system's light/dark setting unless it is `System`.
+pub fn read(theme: globin.prefs.Theme) -> Look needs { Registry, std.sys.Process } {
+    if std.os.target() is .Windows { return windows(theme) }
+    let system = theme == globin.prefs.Theme.System
+    if globin.desk.is_mac() {
+        let style = if system { globin.desk.ask(["defaults", "read", "-g", "AppleInterfaceStyle"]) ?? "" } else { "" }
+        return mac(theme == globin.prefs.Theme.Dark || style == "Dark")
+    }
+    let style = if system { globin.desk.ask(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"]) ?? "" } else { "" }
+    let name = globin.desk.ask(["gsettings", "get", "org.gnome.desktop.interface", "accent-color"]) ?? ""
+    gnome(theme == globin.prefs.Theme.Dark || style.contains("dark"), name)
+}
+
+priv fn mac(dark: bool) -> Look {
+    if dark {
+        Look {
+            dark, base: ui.Color.srgb(38, 38, 40, 1.0), layer: ui.Color.srgb(30, 30, 32, 1.0), line: ui.Color.srgb(58, 58, 60, 1.0), hover: ui.Color.srgb(46, 46, 48, 1.0), pick: ui.Color.srgb(63, 63, 66, 1.0), text: ui.Color.srgb(242, 242, 242, 1.0), dim: ui.Color.srgb(161, 161, 166, 1.0), track: ui.Color.srgb(75, 75, 78, 1.0), bad: ui.Color.srgb(255, 105, 97, 1.0)
+            accent: ui.Color.srgb(59, 155, 255, 1.0), on_accent: grey(0), radius: 6.0, marks: false
+        }
+    } else {
+        Look {
+            dark, base: ui.Color.srgb(236, 236, 236, 1.0), layer: ui.Color.srgb(255, 255, 255, 1.0), line: ui.Color.srgb(217, 217, 217, 1.0), hover: ui.Color.srgb(243, 243, 243, 1.0), pick: ui.Color.srgb(220, 220, 220, 1.0), text: ui.Color.srgb(38, 38, 38, 1.0), dim: ui.Color.srgb(107, 107, 107, 1.0), track: ui.Color.srgb(209, 209, 209, 1.0), bad: ui.Color.srgb(200, 30, 20, 1.0)
+            accent: ui.Color.srgb(10, 106, 224, 1.0), on_accent: grey(255), radius: 6.0, marks: false
+        }
+    }
+}
+
+/// The GNOME accent colours by name; blue when unset or unknown.
+priv fn gnome_accent(name: str) -> ui.Color {
+    if name.contains("teal") { return ui.Color.srgb(33, 144, 164, 1.0) }
+    if name.contains("green") { return ui.Color.srgb(58, 148, 74, 1.0) }
+    if name.contains("yellow") { return ui.Color.srgb(200, 136, 0, 1.0) }
+    if name.contains("orange") { return ui.Color.srgb(237, 91, 0, 1.0) }
+    if name.contains("red") { return ui.Color.srgb(230, 45, 66, 1.0) }
+    if name.contains("pink") { return ui.Color.srgb(213, 97, 153, 1.0) }
+    if name.contains("purple") { return ui.Color.srgb(145, 65, 172, 1.0) }
+    if name.contains("slate") { return ui.Color.srgb(111, 131, 150, 1.0) }
+    ui.Color.srgb(53, 132, 228, 1.0)
+}
+
+priv fn gnome(dark: bool, name: str) -> Look {
+    let accent = gnome_accent(name)
+    if dark {
+        Look {
+            dark, base: ui.Color.srgb(46, 46, 50, 1.0), layer: ui.Color.srgb(34, 34, 38, 1.0), line: ui.Color.srgb(65, 65, 70, 1.0), hover: ui.Color.srgb(56, 56, 60, 1.0), pick: ui.Color.srgb(70, 70, 75, 1.0), text: ui.Color.srgb(255, 255, 255, 1.0), dim: ui.Color.srgb(184, 184, 189, 1.0), track: ui.Color.srgb(80, 80, 85, 1.0), bad: ui.Color.srgb(255, 123, 99, 1.0)
+            accent: ui.Color.mix_srgb(accent, grey(255), 0.35), on_accent: grey(0), radius: 9.0, marks: false
+        }
+    } else {
+        Look {
+            dark, base: ui.Color.srgb(235, 235, 237, 1.0), layer: ui.Color.srgb(250, 250, 251, 1.0), line: ui.Color.srgb(220, 220, 223, 1.0), hover: ui.Color.srgb(228, 228, 230, 1.0), pick: ui.Color.srgb(214, 214, 217, 1.0), text: ui.Color.srgb(50, 50, 55, 1.0), dim: ui.Color.srgb(102, 102, 107, 1.0), track: ui.Color.srgb(205, 205, 208, 1.0), bad: ui.Color.srgb(192, 28, 40, 1.0)
+            accent: accent, on_accent: grey(255), radius: 9.0, marks: false
+        }
+    }
+}
+
+priv fn windows(theme: globin.prefs.Theme) -> Look needs { Registry } {
+    let dark = theme == globin.prefs.Theme.Dark || theme == globin.prefs.Theme.System && (setting("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme") ?? 1) == 0
+    // Stored as 0xAABBGGRR.
+    let raw = setting("Software\\Microsoft\\Windows\\DWM", "AccentColor") ?? 0xFFD47800
+    let accent = ui.Color.srgb((raw & 255).to_u8(), ((raw >> 8) & 255).to_u8(), ((raw >> 16) & 255).to_u8(), 1.0)
+    if dark {
+        Look {
+            dark, base: grey(32), layer: grey(39), line: grey(56), hover: grey(45), pick: grey(55)
+            text: grey(255), dim: grey(178), track: grey(75), bad: ui.Color.srgb(255, 153, 164, 1.0)
+            accent: ui.Color.mix_srgb(accent, grey(255), 0.35), on_accent: grey(0), radius: 4.0, marks: true
+        }
+    } else {
+        Look {
+            dark, base: grey(243), layer: grey(251), line: grey(224), hover: grey(240), pick: grey(230)
+            text: grey(27), dim: grey(93), track: grey(205), bad: ui.Color.srgb(196, 43, 28, 1.0)
+            accent, on_accent: grey(255), radius: 4.0, marks: true
+        }
+    }
+}
+
+pub fn Look.kit(k: Look) -> ui.tokens.Theme { if k.dark { .Dark } else { .Light } }
